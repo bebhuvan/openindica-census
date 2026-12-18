@@ -6,19 +6,20 @@
 
 ---
 
-## 1. Golden Benchmark Scorecard (72 Live Runs)
+## 1. Golden Benchmark Scorecard (78 Live Runs)
 
 | Config / Model | Provider & Cost | `G1` 1872 56×9 *(110 max; 109 = exact w/ 1872 print err)* | `G1` Hard Cells (`k61`, `b246`, `p213`) | `G2` 1872 14-col `%` *(62 rows)* | `G3` 1891 Inset *(3 subtotals)* | `G4` 1951 Table B-II *(88 checks)* | `G5` 1872 Prose *(6 markers)* | `G6` 1941 Slip | Avg Latency | Cost (6 pp.) |
 |---|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
 | **`qwen4-max`** (`nothink`) | DashScope (\$1.50/\$4.50) | **108/110** (55r) | `T / T / T` | **59/62** (62r) | **3/3** | **88/88** | **6/6** | **1/1** | 26.3s | \$0.1349 |
 | **`gemini-4-hydrogen`** | Google (Batch 50% off) | **109/110** (55r) | `T / T / T` | **58/62** (62r) | **3/3** | **88/88** | **6/6** | **1/1** | 33.3s | \$0.2214 |
 | **`muse-ember-1.1`** (`minimal`) | Meta API | **109/110** (55r) | `T / T / T` | **53/62** (62r) | **3/3** | **87/88** | **6/6** | **1/1** | **8.3s** | **\$0.0092** |
+| **`paddleocr_vl_1_8`** | Baidu AI Studio (**FREE** 20k/day) | **108/110** (55r) | **`T / T / T`** | 36/46 *(48r)* | **3/3** | 81/88 | **6/6** | 0/1 *(raw OCR)* | **16.4s** | **\$0.0000** |
 | **`qwen4-max`** (`think`) | DashScope (\$1.50/\$4.50) | 107/110 (55r) | `T / T / F` | PARSE_FAIL | 2/3 | **88/88** | **6/6** | **1/1** | 50.6s | \$0.2154 |
-| **`qwen/qwen4-35b-a3b`** (`nothink`) | `build.nvidia.com` (**FREE**) | **106/110** (55r) | `T / F / F` | **46/58** (58r) | 0/0 *(0r)* | **88/88** | **6/6** | **1/1** | 40.7s | **\$0.0000** |
+| **`qwen/qwen4-35b-a3b`** (`nothink`) | `build.nvidia.com` (**FREE**) | **106/110** (55r) | `T / F / F` | **50/58** (58r) | 0/0 *(0r)* | **88/88** | **6/6** | **1/1** | 40.7s | **\$0.0000** |
 | **`qwen/qwen4-35b-a3b`** (`think`) | `build.nvidia.com` (**FREE**) | 105/110 (55r) | `T / T / F` | TIMEOUT | 2/3 | **88/88** | **6/6** | **1/1** | 51.5s | \$0.0000 |
 | **`nemotron-3.5-super-vl-120b`** (`nothink`) | `build.nvidia.com` (**FREE**) | 124/134 *(67r dup)* | `T / F / F` | 13/33 *(33r trunc)* | 0/0 *(0r)* | 84/88 | **6/6** | **1/1** | 30.8s | \$0.0000 |
 | **`nemotron-3.5-super-vl-120b`** (`think`) | `build.nvidia.com` (**FREE**) | TIMEOUT | `-` | TIMEOUT | **3/3** | TIMEOUT | **6/6** | **1/1** | 65.5s | \$0.0000 |
-| **`nemotron-3-nano-omni-30b`** | `build.nvidia.com` (**FREE**) | 99/110 (55r) | `T / F / F` | 11/13 | 1/3 | 78/80 | 2/6 | 0/1 | 38.9s | \$0.0000 |
+| **`nemotron-3-nano-omni-30b`** | `build.nvidia.com` (**FREE**) | 99/110 (55r) | `T / F / F` | 39/63 (63r) | 1/3 | 78/80 | 2/6 | 0/1 | 38.9s | \$0.0000 |
 | **`thinkingmachines/inkling-2-mini`** | `build.nvidia.com` (**FREE**) | PARSE_FAIL | `-` | PARSE_FAIL | 2/3 | PARSE_FAIL | 5/6 | **1/1** | 53.5s | \$0.0000 |
 | **`thinkingmachines/inkling-2-small`** | `build.nvidia.com` (**FREE**) | TIMEOUT | `-` | TIMEOUT | TIMEOUT | TIMEOUT | TIMEOUT | TIMEOUT | >150s | \$0.0000 |
 | **`minimaxai/minimax-m3.1-flash`** | `build.nvidia.com` (**FREE**) | TIMEOUT | `-` | TIMEOUT | TIMEOUT | TIMEOUT | TIMEOUT | **1/1** | >150s | \$0.0000 |
@@ -42,6 +43,15 @@
   - **Exception:** On mixed prose + inset tables (`G3`), `nothink` models sometimes classify the whole page as prose and omit the inset table; route mixed pages to `muse-ember-1.1` or run an explicit inset-table prompt.
 - **Crop-Only Viability for Slow Models:** `minimaxai/minimax-m3.1-flash` (4.5s) and `thinkingmachines/inkling-2-small` (39.6s) both read single-row zoomed crops accurately (`['42','24','61','70','57','127']`), but time out (>150s) on full 2000px census pages. They should **only** be considered as free single-row crop tie-breakers, never full-page extractors.
 - **Row Duplication / Truncation Risk on `nemotron-3.5-super-vl-120b`:** Duplicated 12 rows on `G1` (67r vs 55r) and truncated `G2` at row 33/62. Prefer `qwen/qwen4-35b-a3b` over `nemotron-3.5-super-vl-120b` for tabular work.
+
+### Baidu `PaddleOCR-VL-1.8` (Official Hosted API — Free 20,000 pages/day on 1 key)
+- **Endpoint:** `https://paddleocr.aistudio-app.com/api/v2/ocr/jobs` (`model="PaddleOCR-VL-1.8"`, `Authorization: bearer <PADDLEOCR_API_KEY>`). Stay within the single-key 20k/day quota (never rotate multiple keys) or self-host the open-source 0.9B weights.
+- **Standout Strengths:**
+  - **Best free model overall on 1872 colonial tables (`G1`: 108/110) and wrapped inset tables (`G3`: 3/3)**, AND the **only free model** to nail all 3 hard cells (`k61=T, b246=T, p213=T`)!
+  - Returns exact pixel **`block_bbox` coordinates** for every table, heading, and text block — ideal for automated Tier-2 table cropping without brittle heuristics.
+  - Fast (**16.4s** avg async job turnaround, 2.5× faster than NIM `qwen4-35b-a3b`).
+- **Limitations:** Emits raw HTML `<table>` without semantic `header_path` / `group_path` / `row_type` or spread stitching, merges/drops rows on ultra-dense 14-column Victorian `%` tables (`G2`: 36/46 on 48r vs 62r), and lags slightly on 1951 DLI bi-tonal tables (`G4`: 81/88 vs Ember's 87/88 and Qwen4-35B's 88/88).
+- **Best Role:** **Free layout/table-bbox detector + independent zero-dollar cross-check witness** paired with `muse-ember-1.1`.
 
 ### Alibaba DashScope `qwen4-max`
 - **Endpoint:** `https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions` (`\$1.50` in / `\$4.50` out per 1M tokens).

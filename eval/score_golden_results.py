@@ -34,7 +34,7 @@ def rescore_g1(parsed: dict[str, Any]) -> dict[str, Any]:
                         failed += 1
     # Check hard cells & print-error preservation using last 9 data cells
     by_lbl = {
-        str(r.get("row_label", "")).lower(): (
+        (str(r.get("row_label", "")) + " " + " ".join(str(x) for x in (r.get("cells") or [])[:2])).lower(): (
             (r.get("cells") or [])[-9:] if len(r.get("cells") or []) >= 9 else (r.get("cells") or [])
         )
         for r in rows
@@ -62,10 +62,9 @@ def rescore_g2(parsed: dict[str, Any]) -> dict[str, Any]:
         cells = r.get("cells") or []
         if any("[illegible]" in str(c).lower() for c in cells):
             illegible += 1
-        # Find 9 consecutive numeric cells (skip leading label if model duplicated it)
-        nums = [parse_census_number(str(c)).value for c in cells]
-        # Take first 9 numeric values
-        first9 = [v for v in nums[:10] if v is not None][:9]
+        # Find first 9 numeric cells (ignoring leading text/label columns)
+        nums = [parse_census_number(str(c)).value for c in cells if str(c).strip() and not str(c).strip().endswith("......")]
+        first9 = [v for v in nums if v is not None][:9]
         if len(first9) == 9:
             s = sum(first9)
             if 99.7 <= s <= 100.3:
@@ -116,8 +115,11 @@ def rescore_g4(parsed: dict[str, Any]) -> dict[str, Any]:
     failed = 0
     for r in rows:
         cells = r.get("cells") or []
-        # Take last 6 cells if 7 (when col 1 State was included in cells)
-        c6 = cells[-6:] if len(cells) >= 6 else []
+        # Strip trailing empty columns (e.g. from HTML colspan padding) before taking last 6 data cells
+        trimmed = list(cells)
+        while trimmed and not str(trimmed[-1]).strip():
+            trimmed.pop()
+        c6 = trimmed[-6:] if len(trimmed) >= 6 else []
         if len(c6) == 6:
             vals = [parse_census_number(str(c)).value for c in c6]
             if all(v is not None for v in vals):
