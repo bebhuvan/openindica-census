@@ -1,4 +1,4 @@
-"""Facing-spread (verso + recto) and multi-page table stitching engine."""
+"""Facing-spread (verso + recto) and vertical multi-page table continuation stitching."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ def stitch_facing_spread(
     v_rows = verso.get("rows") or []
     r_rows = recto.get("rows") or []
 
-    # Re-index recto columns sequentially after verso
     offset = len(v_cols)
     merged_cols: list[dict[str, Any]] = list(v_cols)
     for i, rc in enumerate(r_cols):
@@ -31,7 +30,6 @@ def stitch_facing_spread(
             }
         )
 
-    # Align non-section rows 1:1 by order; warn if row counts differ
     v_data = [r for r in v_rows if r.get("row_type") != "section_header"]
     r_data = [r for r in r_rows if r.get("row_type") != "section_header"]
 
@@ -72,5 +70,70 @@ def stitch_facing_spread(
         "columns": merged_cols,
         "rows": merged_rows,
         "footnotes": list(verso.get("footnotes") or []) + list(recto.get("footnotes") or []),
+        "source_scan_pages": list(verso.get("source_scan_pages") or []) + list(recto.get("source_scan_pages") or []),
     }
     return stitched, warnings
+
+
+def _col_signature(table: dict[str, Any]) -> tuple[str, ...]:
+    cols = table.get("columns") or []
+    return tuple(
+        " > ".join(h.strip().lower().rstrip(".") for h in (c.get("header_path") or []))
+        for c in cols
+    )
+
+
+def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, Any]) -> bool:
+    """Return True if next_table is a vertical multi-page continuation of prev_table."""
+    p_cols = prev_table.get("columns") or []
+    n_cols = next_table.get("columns") or []
+    if not p_cols or len(p_cols) != len(n_cols):
+        return False
+
+    # If previous table already ended with a grand_total, start a new table
+    p_rows = [r for r in (prev_table.get("rows") or []) if r.get("row_type") != "section_header"]
+    if p_rows and p_rows[-1].get("row_type") == "grand_total":
+        return False
+
+    # Same column signature OR explicit continuation marker in next title
+    next_title = str(next_table.get("table_title") or "").lower()
+    if _col_signature(prev_table) == _col_signature(next_table):
+        return True
+    return any(k in next_title for k in ("contd", "continued", "cont."))
+
+
+def stitch_vertical_continuations(tables: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge consecutive tables that continue the same schema across multiple pages."""
+    if not tables:
+        return []
+
+    stitched_list: list[dict[str, Any]] = []
+    cur = dict(tables[0])
+    cur["rows"] = [dict(r) for r in (cur.get("rows") or [])]
+    cur["footnotes"] = list(cur.get("footnotes") or [])
+    cur["source_scan_pages"] = list(cur.get("source_scan_pages") or [])
+
+    for nxt in tables[1:]:
+        if can_continue_vertically(cur, nxt):
+            # Append rows and re-index sequentially
+            base_idx = len(cur["rows"])
+            for offset, r in enumerate(nxt.get("rows") or []):
+                rc = dict(r)
+                rc["row_index"] = base_idx + offset
+                cur["rows"].append(rc)
+            cur["footnotes"] = list(dict.fromkeys(cur["footnotes"] + list(nxt.get("footnotes") or [])))
+            cur["source_scan_pages"] = list(
+                dict.fromkeys(cur["source_scan_pages"] + list(nxt.get("source_scan_pages") or []))
+            )
+            cur["printed_page_number"] = (
+                f"{cur.get('printed_page_number', '')}, {nxt.get('printed_page_number', '')}"
+            ).strip(", ")
+        else:
+            stitched_list.append(cur)
+            cur = dict(nxt)
+            cur["rows"] = [dict(r) for r in (cur.get("rows") or [])]
+            cur["footnotes"] = list(cur.get("footnotes") or [])
+            cur["source_scan_pages"] = list(cur.get("source_scan_pages") or [])
+
+    stitched_list.append(cur)
+    return stitched_list

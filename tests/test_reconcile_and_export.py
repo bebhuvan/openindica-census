@@ -9,12 +9,14 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from openindica_census.export import export_table_bundle
+from openindica_census.llm_clients import merge_band_tables
+from openindica_census.pipeline import _detect_confirmed_print_errors
 from openindica_census.reconcile import (
     expand_ditto_label,
     parse_census_number,
     reconcile_table,
 )
-from openindica_census.stitch import stitch_facing_spread
+from openindica_census.stitch import stitch_facing_spread, stitch_vertical_continuations
 
 
 def test_parse_census_number_victorian_variants() -> None:
@@ -146,3 +148,98 @@ def test_stitch_facing_spread_and_export(tmp_path: Path) -> None:
     with Path(res["tidy_csv"]).open(encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     assert rows[0]["verification_status"] == "verified_exact"
+
+
+def test_reconcile_pct_100_and_group_subtotals() -> None:
+    pct_table = {
+        "columns": [
+            {"col_index": i, "printed_col_num": str(i + 2), "header_path": ["Hindoos", "Percentage on Total Hindoo Population", f"Age {i}"]}
+            for i in range(9)
+        ],
+        "rows": [
+            {
+                "row_index": 0,
+                "row_type": "data",
+                "group_path": ["KOLAPUR"],
+                "row_label": "Kurveer Males",
+                "cells": ["4·88", "14·96", "16·62", "13·94", "18·84", "14·10", "9·42", "5·14", "2·20"],
+            },
+            {
+                "row_index": 1,
+                "row_type": "data",
+                "group_path": ["KOLAPUR"],
+                "row_label": "Broken Row",
+                "cells": ["4·88", "14·96", "16·62", "13·94", "18·84", "14·10", "9·42", "5·14", "8·20"],
+            },
+        ],
+    }
+    rep = reconcile_table(pct_table)
+    assert rep.passed == 1
+    assert rep.failed == 1
+
+    sub_table = {
+        "columns": [{"col_index": 0, "printed_col_num": "1", "header_path": ["Population"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Thibetan", "cells": ["20,544"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "Kanáwari", "cells": ["9,265"]},
+            {"row_index": 2, "row_type": "subtotal", "group_path": [], "row_label": "Total, Himalayan", "cells": ["29,809"]},
+        ],
+    }
+    rep_sub = reconcile_table(sub_table)
+    assert rep_sub.passed == 1
+    assert rep_sub.failed == 0
+
+
+def test_merge_band_tables_deduplicates_overlap() -> None:
+    top = {
+        "columns": [{"col_index": 0, "printed_col_num": "1", "header_path": ["Males"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Row A", "cells": ["10"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "Row B", "cells": ["20"]},
+        ],
+        "footnotes": ["* note 1"],
+    }
+    bot = {
+        "columns": [{"col_index": 0, "printed_col_num": "1", "header_path": ["Males"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Row B", "cells": ["20"]},
+            {"row_index": 1, "row_type": "total", "group_path": [], "row_label": "Total", "cells": ["30"]},
+        ],
+        "footnotes": ["* note 1", "† note 2"],
+    }
+    merged = merge_band_tables(top, bot)
+    assert [r["row_label"] for r in merged["rows"]] == ["Row A", "Row B", "Total"]
+    assert merged["footnotes"] == ["* note 1", "† note 2"]
+
+
+def test_stitch_vertical_continuations_and_print_error_detection() -> None:
+    cols = [
+        {"col_index": 0, "printed_col_num": "1", "header_path": ["Hindoos", "Males"]},
+        {"col_index": 1, "printed_col_num": "2", "header_path": ["Hindoos", "Females"]},
+        {"col_index": 2, "printed_col_num": "3", "header_path": ["Hindoos", "Total"]},
+    ]
+    t1 = {
+        "table_title": "Table IX",
+        "printed_page_number": "288",
+        "source_scan_pages": [321],
+        "columns": cols,
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Kámál Khán", "cells": ["42", "24", "61"]}],
+        "footnotes": [],
+    }
+    t2 = {
+        "table_title": "Table IX—contd.",
+        "printed_page_number": "290",
+        "source_scan_pages": [323],
+        "columns": cols,
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Sewan", "cells": ["997", "959", "1,956"]}],
+        "footnotes": [],
+    }
+    stitched = stitch_vertical_continuations([t1, t2])
+    assert len(stitched) == 1
+    assert len(stitched[0]["rows"]) == 2
+    assert stitched[0]["source_scan_pages"] == [321, 323]
+
+    errata = _detect_confirmed_print_errors("t1", t1, t1, "https://archive.org/details/x/page/n321")
+    assert len(errata) == 1
+    assert errata[0]["row_label"] == "Kámál Khán"
+    assert errata[0]["classification"] == "confirmed_source_print_error"

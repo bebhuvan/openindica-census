@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from openindica_census.export import export_table_bundle
+from openindica_census.pipeline import run_volume
 from openindica_census.reconcile import reconcile_table
 
 app = typer.Typer(help="OpenIndica-Census: scholarly archival census digitization & reconciliation.")
@@ -63,6 +64,31 @@ def export(
         source_page_url=source_url,
     )
     console.print_json(data=result)
+
+
+@app.command("run-volume")
+def run_volume_cmd(
+    ia_id: Annotated[str, typer.Argument(help="Internet Archive identifier (e.g. variouscensusin05unkngoog).")],
+    start_page: Annotated[int, typer.Option("--start", help="First scan page (inclusive).")],
+    end_page: Annotated[int, typer.Option("--end", help="Last scan page (inclusive).")],
+    out_dir: Annotated[Path, typer.Option("--out", "-o", help="Output working & release directory.")],
+    workers: Annotated[int, typer.Option("--workers", "-w", help="Concurrent Ember workers.")] = 4,
+    band_split: Annotated[bool, typer.Option("--band-split/--no-band-split", help="Enable Ember 2x band-split guardrail.")] = True,
+    qwen_escalation: Annotated[bool, typer.Option("--qwen/--no-qwen", help="Enable surgical Qwen4-Max Tier-2 escalation.")] = True,
+    stitch_continuations: Annotated[bool, typer.Option("--stitch-cont/--no-stitch-cont", help="Stitch vertical multi-page continuations.")] = True,
+) -> None:
+    """Run the full resumable Ember-first tiered volume pipeline and emit scholarly Parquet/DuckDB/CSV release."""
+    qa = run_volume(
+        ia_id=ia_id,
+        start_page=start_page,
+        end_page=end_page,
+        out_dir=out_dir,
+        workers=workers,
+        enable_band_split=band_split,
+        enable_qwen_escalation=qwen_escalation,
+        stitch_continuations=stitch_continuations,
+    )
+    console.print_json(data=qa)
 
 
 if __name__ == "__main__":

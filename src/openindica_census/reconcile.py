@@ -167,7 +167,27 @@ def detect_split_total_groups(columns: list[dict[str, Any]]) -> list[tuple[int, 
     return groups
 
 
-def reconcile_table(table: dict[str, Any], tol: float = 1e-6) -> ReconciliationReport:
+def detect_percentage_groups(columns: list[dict[str, Any]]) -> list[list[int]]:
+    """Detect contiguous groups of >= 4 columns sharing a 'percentage'/'per cent' parent header."""
+    groups: list[list[int]] = []
+    cur_parent: str | None = None
+    cur_cols: list[int] = []
+    for idx, col in enumerate(columns):
+        parent = _parent_header(col)
+        is_pct = "percent" in parent or "per cent" in parent or "%" in parent
+        if is_pct and parent == cur_parent:
+            cur_cols.append(idx)
+        else:
+            if len(cur_cols) >= 4:
+                groups.append(cur_cols)
+            cur_parent = parent if is_pct else None
+            cur_cols = [idx] if is_pct else []
+    if len(cur_cols) >= 4:
+        groups.append(cur_cols)
+    return groups
+
+
+def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0.30) -> ReconciliationReport:
     """Run all deterministic mathematical checks on an extracted census table."""
     columns = table.get("columns") or []
     rows = table.get("rows") or []
@@ -228,48 +248,145 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6) -> ReconciliationR
                 )
             )
 
-    # 2. Horizontal Total X == Part1 X + Part2 X (e.g., Self-supporting + Earning dependants)
-    for tot_i, part_indices in detect_split_total_groups(columns):
+    # 2. Horizontal Total X == Part1 X + Part2 X (skip on unstitched facing-spread halves
+    #    where grand-total columns sum across both verso and recto pages)
+    is_unstitched_half = table.get("is_facing_spread_half") in ("verso_left", "recto_right")
+    if not is_unstitched_half:
+        for tot_i, part_indices in detect_split_total_groups(columns):
+            for r in rows:
+                r_idx = int(r.get("row_index", -1))
+                p_cells = parsed_grid.get(r_idx)
+                if not p_cells or len(p_cells) != n_cols:
+                    continue
+                pt = p_cells[tot_i]
+                p_parts = [p_cells[j] for j in part_indices]
+                if pt.is_illegible or any(p.is_illegible for p in p_parts):
+                    checks.append(
+                        CheckResult(
+                            rule="horizontal_split_total",
+                            status="skipped_illegible",
+                            row_index=r_idx,
+                            row_label=r.get("row_label", ""),
+                            col_indices=[tot_i, *part_indices],
+                        )
+                    )
+                    continue
+                if pt.value is None or any(p.value is None for p in p_parts):
+                    continue
+                comp = sum(p.value for p in p_parts)  # type: ignore[misc]
+                diff = comp - pt.value
+                checks.append(
+                    CheckResult(
+                        rule="horizontal_split_total",
+                        status="pass" if abs(diff) <= tol else "fail",
+                        row_index=r_idx,
+                        row_label=r.get("row_label", ""),
+                        col_indices=[tot_i, *part_indices],
+                        computed=comp,
+                        printed=pt.value,
+                        diff=diff,
+                    )
+                )
+
+    # 3. Horizontal 100% percentage distribution checks (e.g. 1872 age-bracket percentages)
+    for pct_cols in detect_percentage_groups(columns):
         for r in rows:
             r_idx = int(r.get("row_index", -1))
             p_cells = parsed_grid.get(r_idx)
             if not p_cells or len(p_cells) != n_cols:
                 continue
-            pt = p_cells[tot_i]
-            p_parts = [p_cells[j] for j in part_indices]
-            if pt.is_illegible or any(p.is_illegible for p in p_parts):
+            grp = [p_cells[c] for c in pct_cols]
+            if any(pc.is_illegible for pc in grp):
                 checks.append(
                     CheckResult(
-                        rule="horizontal_split_total",
+                        rule="horizontal_pct_100",
                         status="skipped_illegible",
                         row_index=r_idx,
                         row_label=r.get("row_label", ""),
-                        col_indices=[tot_i, *part_indices],
+                        col_indices=pct_cols,
                     )
                 )
                 continue
-            if pt.value is None or any(p.value is None for p in p_parts):
+            if any(pc.value is None for pc in grp):
                 continue
-            comp = sum(p.value for p in p_parts)  # type: ignore[misc]
-            diff = comp - pt.value
+            comp = sum(pc.value for pc in grp)  # type: ignore[misc]
+            if comp == 0.0:
+                continue
+            diff = comp - 100.0
             checks.append(
                 CheckResult(
-                    rule="horizontal_split_total",
-                    status="pass" if abs(diff) <= tol else "fail",
+                    rule="horizontal_pct_100",
+                    status="pass" if abs(diff) <= pct_tol else "fail",
                     row_index=r_idx,
                     row_label=r.get("row_label", ""),
-                    col_indices=[tot_i, *part_indices],
-                    computed=comp,
-                    printed=pt.value,
-                    diff=diff,
+                    col_indices=pct_cols,
+                    computed=round(comp, 4),
+                    printed=100.0,
+                    diff=round(diff, 4),
                 )
             )
 
-    # 3. Vertical column sums against bottom total/grand_total row (when single flat block)
-    data_rows = [
-        r for r in rows if r.get("row_type") == "data" and len(parsed_grid.get(int(r.get("row_index", -1)), [])) == n_cols
-    ]
+    # 4. Vertical group-subtotal checks (consecutive data rows summing into each subtotal row)
     subtotal_rows = [r for r in rows if r.get("row_type") == "subtotal"]
+    if subtotal_rows:
+        for c_idx in range(n_cols):
+            running = 0.0
+            has_data = False
+            has_bad = False
+            for r in rows:
+                r_type = r.get("row_type")
+                if r_type == "section_header":
+                    continue
+                r_idx = int(r.get("row_index", -1))
+                p_cells = parsed_grid.get(r_idx)
+                if not p_cells or len(p_cells) != n_cols:
+                    continue
+                pc = p_cells[c_idx]
+                if r_type == "data":
+                    has_data = True
+                    if pc.is_illegible or pc.value is None:
+                        has_bad = True
+                    else:
+                        running += pc.value
+                elif r_type == "subtotal":
+                    if has_data:
+                        if has_bad or pc.is_illegible:
+                            checks.append(
+                                CheckResult(
+                                    rule="vertical_group_subtotal",
+                                    status="skipped_illegible",
+                                    row_index=r_idx,
+                                    row_label=r.get("row_label", ""),
+                                    col_indices=[c_idx],
+                                )
+                            )
+                        elif pc.value is not None:
+                            diff = running - pc.value
+                            checks.append(
+                                CheckResult(
+                                    rule="vertical_group_subtotal",
+                                    status="pass" if abs(diff) <= tol else "fail",
+                                    row_index=r_idx,
+                                    row_label=r.get("row_label", ""),
+                                    col_indices=[c_idx],
+                                    computed=running,
+                                    printed=pc.value,
+                                    diff=diff,
+                                )
+                            )
+                    running = 0.0
+                    has_data = False
+                    has_bad = False
+
+    # 5. Vertical column sums against bottom total/grand_total row (exclude any row whose label
+    #    explicitly says 'total' from data_rows so misclassified subtotals are never double-counted)
+    data_rows = [
+        r
+        for r in rows
+        if r.get("row_type") == "data"
+        and "total" not in str(r.get("row_label") or "").lower()
+        and len(parsed_grid.get(int(r.get("row_index", -1)), [])) == n_cols
+    ]
     total_rows = [
         r
         for r in rows
