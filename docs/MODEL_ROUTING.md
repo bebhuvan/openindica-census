@@ -6,12 +6,14 @@
 
 ---
 
-## 1. Golden Benchmark Scorecard (60 Live Runs)
+## 1. Golden Benchmark Scorecard (72 Live Runs)
 
 | Config / Model | Provider & Cost | `G1` 1872 56×9 *(110 max; 109 = exact w/ 1872 print err)* | `G1` Hard Cells (`k61`, `b246`, `p213`) | `G2` 1872 14-col `%` *(62 rows)* | `G3` 1891 Inset *(3 subtotals)* | `G4` 1951 Table B-II *(88 checks)* | `G5` 1872 Prose *(6 markers)* | `G6` 1941 Slip | Avg Latency | Cost (6 pp.) |
 |---|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
+| **`qwen4-max`** (`nothink`) | DashScope (\$1.50/\$4.50) | **108/110** (55r) | `T / T / T` | **59/62** (62r) | **3/3** | **88/88** | **6/6** | **1/1** | 26.3s | \$0.1349 |
 | **`gemini-4-hydrogen`** | Google (Batch 50% off) | **109/110** (55r) | `T / T / T` | **58/62** (62r) | **3/3** | **88/88** | **6/6** | **1/1** | 33.3s | \$0.2214 |
 | **`muse-ember-1.1`** (`minimal`) | Meta API | **109/110** (55r) | `T / T / T` | **53/62** (62r) | **3/3** | **87/88** | **6/6** | **1/1** | **8.3s** | **\$0.0092** |
+| **`qwen4-max`** (`think`) | DashScope (\$1.50/\$4.50) | 107/110 (55r) | `T / T / F` | PARSE_FAIL | 2/3 | **88/88** | **6/6** | **1/1** | 50.6s | \$0.2154 |
 | **`qwen/qwen4-35b-a3b`** (`nothink`) | `build.nvidia.com` (**FREE**) | **106/110** (55r) | `T / F / F` | **46/58** (58r) | 0/0 *(0r)* | **88/88** | **6/6** | **1/1** | 40.7s | **\$0.0000** |
 | **`qwen/qwen4-35b-a3b`** (`think`) | `build.nvidia.com` (**FREE**) | 105/110 (55r) | `T / T / F` | TIMEOUT | 2/3 | **88/88** | **6/6** | **1/1** | 51.5s | \$0.0000 |
 | **`nemotron-3.5-super-vl-120b`** (`nothink`) | `build.nvidia.com` (**FREE**) | 124/134 *(67r dup)* | `T / F / F` | 13/33 *(33r trunc)* | 0/0 *(0r)* | 84/88 | **6/6** | **1/1** | 30.8s | \$0.0000 |
@@ -41,6 +43,10 @@
 - **Crop-Only Viability for Slow Models:** `minimaxai/minimax-m3.1-flash` (4.5s) and `thinkingmachines/inkling-2-small` (39.6s) both read single-row zoomed crops accurately (`['42','24','61','70','57','127']`), but time out (>150s) on full 2000px census pages. They should **only** be considered as free single-row crop tie-breakers, never full-page extractors.
 - **Row Duplication / Truncation Risk on `nemotron-3.5-super-vl-120b`:** Duplicated 12 rows on `G1` (67r vs 55r) and truncated `G2` at row 33/62. Prefer `qwen/qwen4-35b-a3b` over `nemotron-3.5-super-vl-120b` for tabular work.
 
+### Alibaba DashScope `qwen4-max`
+- **Endpoint:** `https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions` (`\$1.50` in / `\$4.50` out per 1M tokens).
+- **`enable_thinking: false` (REQUIRED):** Strictly dominated `enable_thinking: true` across every metric — **#1 highest score on the 14-column Victorian mid-dot `%` table (`G2`: 59/62)**, **88/88** on `G4`, **3/3** on `G3`, **2× faster** (26.3s vs 50.6s), **37% cheaper** (\$0.1349 vs \$0.2154), and **39% cheaper than `gemini-4-hydrogen` Batch** (\$0.2214). With `enable_thinking: true`, `G2` truncated into a JSON parse failure.
+
 ### Google `gemini-4-hydrogen`
 - **Schema Trap:** `v1beta` `responseSchema` rejects `additionalProperties: false` — always strip it recursively (handled automatically in `GeminiHydrogenClient`).
 - **Role:** Highest accuracy across every single archetype (including **58/62** on the 14-column Victorian mid-dot percentage table `G2` and **88/88** on `G4`), at ~24× the cost of `muse-ember-1.1`. Use strictly via **Batch API (50% off)** for **Tier-2 escalation** and ultra-dense 12–20 column spreads.
@@ -55,5 +61,5 @@
 | **Narrative Prose & Reports (`G5`)** | `muse-ember-1.1` (`minimal`, 4.6s, ~\$0.70/1k pp.) | `qwen/qwen4-35b-a3b` (`nothink`, **FREE**) | `gemini-4-hydrogen` (Batch) only if `[illegible]` > 5 |
 | **Standard & Post-1951 Tables (≤10 cols, `G1`, `G4`)** | `muse-ember-1.1` (strict `json_schema`, 8–11s, ~\$1.50/1k pp.) | `qwen/qwen4-35b-a3b` (`nothink`, **FREE**) on flagged rows | 1) Ember 2× crop+sharpen → 2) `gemini-4-hydrogen` (Batch) |
 | **Mixed Prose + Inset Tables (`G3`)** | `muse-ember-1.1` (strict `json_schema`, 7.8s, 3/3) | — | `gemini-4-hydrogen` (Batch) |
-| **Dense Wide Tables (12–20 cols, Victorian `·` decimals, `G2`, facing spreads)** | `muse-ember-1.1` (strict `json_schema`) + deterministic math check | — | `gemini-4-hydrogen` (Batch) on any page with `< 95%` math pass rate |
-| **Confirmed Print-Error Arbitration (`errata_ledger.csv`)** | Two-model agreement (`muse-ember-1.1` 2× crop + `gemini-4-hydrogen` or `qwen4-35b-a3b` crop) + two-way math proof | `minimax-m3.1-flash` crop tie-breaker (**FREE**) | Human spot-check with 1-click zoomed crop |
+| **Dense Wide Tables (12–20 cols, Victorian `·` decimals, `G2`, facing spreads)** | `muse-ember-1.1` (strict `json_schema`) + deterministic math check | — | **`qwen4-max` (`enable_thinking=False`)** primary (fastest, cheapest, #1 on `G2` 59/62) → `gemini-4-hydrogen` (Batch) tie-breaker |
+| **Confirmed Print-Error Arbitration (`errata_ledger.csv`)** | Two-model agreement (`muse-ember-1.1` 2× crop + `qwen4-max` `nothink` or `gemini-4-hydrogen`) + two-way math proof | `qwen/qwen4-35b-a3b` or `minimax-m3.1-flash` crop tie-breaker (**FREE**) | Human spot-check with 1-click zoomed crop |
