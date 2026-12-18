@@ -1,0 +1,98 @@
+{
+  "schema_version": "openindica-census-golden-v1",
+  "description": "Stratified 6-document multi-era golden benchmark covering dense colonial spreads, Victorian mid-dot percentages with ink blots, wrapped inset tables with ditto marks, 1951 bi-tonal DLI livelihood tables, 1872 bi-tonal narrative prose, and non-content DLI library slips.",
+  "documents": [
+    {
+      "id": "G1_1872_dense_table",
+      "decade": "1871-72",
+      "archetype": "statistical_table_spread_verso",
+      "ia_id": "variouscensusin05unkngoog",
+      "scan_page": 321,
+      "image_path": "data/canary_scans/1872_bombay_oxford/n0321.jpg",
+      "expected_page_class": "statistical_table_spread_verso",
+      "expected_columns": 9,
+      "expected_data_rows_approx": 55,
+      "check_mode": "m_f_total_and_col_sum",
+      "known_print_errors": [
+        {
+          "row_label": "Kámál Khán",
+          "column": "Hindoos > Total",
+          "printed": "61",
+          "expected_math": "66",
+          "note": "Verified visually on crop_kamal_khan.png; 1872 book literally prints 42 | 24 | 61 while vertical total 50,280 reflects 66."
+        }
+      ],
+      "hard_cells": [
+        {"row_label": "Bádá", "col_index": 3, "truth": "246"},
+        {"row_label": "Pirpátho", "col_index": 3, "truth": "213"}
+      ]
+    },
+    {
+      "id": "G2_1872_pct_table",
+      "decade": "1871-72",
+      "archetype": "statistical_table_spread_verso_pct",
+      "ia_id": "variouscensusin05unkngoog",
+      "scan_page": 497,
+      "image_path": "data/canary_scans/1872_bombay_oxford/n0497.jpg",
+      "expected_page_class": "statistical_table_spread_verso",
+      "expected_columns": 14,
+      "check_mode": "pct_100_sum",
+      "notes": "Victorian raised mid-dot decimals (4·88), 3-level headers, 100.0% row sums across cols 0..8, ink blot on Akalkote Total Females col 5."
+    },
+    {
+      "id": "G3_1891_inset_table",
+      "decade": "1891",
+      "archetype": "prose_with_inset_table",
+      "ia_id": "cu31924023177268",
+      "scan_page": 153,
+      "image_path": "data/canary_scans/1891_general_report_cornell/n0153.jpg",
+      "expected_page_class": "prose_with_inset_table",
+      "expected_columns": 1,
+      "check_mode": "group_subtotals",
+      "notes": "Wrapped inset table next to prose, margin side-notes, ditto marks (,,), diacritics (Bôdo, Khási), 3 exact group subtotals (245,270; 609,415; 36,985)."
+    },
+    {
+      "id": "G4_1951_livelihood",
+      "decade": "1951",
+      "archetype": "statistical_table_single",
+      "ia_id": "in.ernet.dli.2015.98370",
+      "scan_page": 120,
+      "image_path": "data/canary_scans/1951_vol1_pt2b_dli/n0120.jpg",
+      "expected_page_class": "statistical_table_single",
+      "expected_columns": 6,
+      "check_mode": "livelihood_identities",
+      "notes": "1951 Table B-II bi-tonal DLI scan, hierarchical State subtotals + Natural Divisions, 88 horizontal Total = Self-supporting + Earning dependants identities, .. nil markers."
+    },
+    {
+      "id": "G5_1872_blotty_prose",
+      "decade": "1871-72",
+      "archetype": "prose_only",
+      "ia_id": "in.ernet.dli.2015.94529",
+      "scan_page": 165,
+      "image_path": "data/canary_scans/1872_bengal_dli/n0165.jpg",
+      "expected_page_class": "prose_only",
+      "expected_columns": 0,
+      "check_mode": "prose_markers",
+      "required_substrings": [
+        "3,825,571",
+        "Hazareebagh",
+        "715,386",
+        "771,844",
+        "Palamow",
+        "Ethnology of Bengal, page 163"
+      ]
+    },
+    {
+      "id": "G6_1941_library_slip",
+      "decade": "1941",
+      "archetype": "blank_or_library_slip",
+      "ia_id": "in.ernet.dli.2015.85472",
+      "scan_page": 165,
+      "image_path": "data/canary_scans/1941_vol1_dli/n0165.jpg",
+      "expected_page_class": "blank_or_library_slip",
+      "expected_columns": 0,
+      "check_mode": "router_only",
+      "notes": "Non-content UNIVERSAL LIBRARY OU_172586 barcode slip; must be classified blank_or_library_slip with 0 rows."
+    }
+  ]
+}
