@@ -1,0 +1,263 @@
+{
+  "1871-72": {
+    "volumes_found": 28,
+    "high_dpi_300plus": 26,
+    "already_in_openindica": 0,
+    "total_pages_discovered": 806,
+    "top_3": [
+      {
+        "ia_id": "variouscensusin05unkngoog",
+        "ppi": 600,
+        "pages": 766,
+        "title": "Census of the Bombay Presidency taken on the 21st February 1872",
+        "contributor": "Oxford University"
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.94529",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Report On The Census Of Bengal(1872)",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.47396",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Report Of Madras Presidency (1871)",
+        "contributor": ""
+      }
+    ]
+  },
+  "1881": {
+    "volumes_found": 56,
+    "high_dpi_300plus": 55,
+    "already_in_openindica": 0,
+    "total_pages_discovered": 289,
+    "top_3": [
+      {
+        "ia_id": "in.ernet.dli.2015.24415",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Imperial Census Of Presidency Of Madras (1881) Vol. 4",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.47395",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Report Of Bengal (1881) Vol. 2",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.196128",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Report Of Bengal (1881) Vol. 2",
+        "contributor": ""
+      }
+    ]
+  },
+  "1891": {
+    "volumes_found": 170,
+    "high_dpi_300plus": 165,
+    "already_in_openindica": 0,
+    "total_pages_discovered": 1761,
+    "top_3": [
+      {
+        "ia_id": "cu31924023177268",
+        "ppi": 300,
+        "pages": 340,
+        "title": "Census of India, 1891 : General report",
+        "contributor": "Cornell University Library"
+      },
+      {
+        "ia_id": "censusindia01unkngoog",
+        "ppi": 0,
+        "pages": 349,
+        "title": "Census of India, 1891",
+        "contributor": "Harvard University"
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.196114",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India (1891) Vol. 1",
+        "contributor": ""
+      }
+    ]
+  },
+  "1901": {
+    "volumes_found": 224,
+    "high_dpi_300plus": 187,
+    "already_in_openindica": 12,
+    "total_pages_discovered": 25118,
+    "top_3": [
+      {
+        "ia_id": "dievolksdichtein00bl",
+        "ppi": 400,
+        "pages": 92,
+        "title": "Die Volksdichte in der oberen Gangesebene auf Grund des \"Census of India, 1901.\"",
+        "contributor": "Robarts - University of Toronto"
+      },
+      {
+        "ia_id": "cu31924071145571",
+        "ppi": 300,
+        "pages": 602,
+        "title": "Census of India, 1901",
+        "contributor": "Cornell University Library"
+      },
+      {
+        "ia_id": "cu31924071135879",
+        "ppi": 300,
+        "pages": 520,
+        "title": "Census of India, 1901",
+        "contributor": "Cornell University Library"
+      }
+    ]
+  },
+  "1911": {
+    "volumes_found": 103,
+    "high_dpi_300plus": 99,
+    "already_in_openindica": 25,
+    "total_pages_discovered": 5020,
+    "top_3": [
+      {
+        "ia_id": "censusofindiav1pt1indi",
+        "ppi": 300,
+        "pages": 504,
+        "title": "Census of India, 1911 ..",
+        "contributor": "University of California Libraries"
+      },
+      {
+        "ia_id": "censusofindiav16pt1indi",
+        "ppi": 300,
+        "pages": 414,
+        "title": "Census of India, 1911 ..",
+        "contributor": "University of California Libraries"
+      },
+      {
+        "ia_id": "censusofindiav1pt2indi",
+        "ppi": 300,
+        "pages": 462,
+        "title": "Census of India, 1911 ..",
+        "contributor": "University of California Libraries"
+      }
+    ]
+  },
+  "1921": {
+    "volumes_found": 114,
+    "high_dpi_300plus": 110,
+    "already_in_openindica": 9,
+    "total_pages_discovered": 548,
+    "top_3": [
+      {
+        "ia_id": "cu31924014522746",
+        "ppi": 300,
+        "pages": 367,
+        "title": "Census of India, 1921. Vol",
+        "contributor": "Cornell University Library"
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.55998",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1921 Vol.13 Madras Pt.1 (report)",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.49083",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Publications, Ceylon (1921) Vol. 2",
+        "contributor": ""
+      }
+    ]
+  },
+  "1931": {
+    "volumes_found": 141,
+    "high_dpi_300plus": 136,
+    "already_in_openindica": 13,
+    "total_pages_discovered": 0,
+    "top_3": [
+      {
+        "ia_id": "in.gov.ignca.31126",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census of India 1931 vol.18 (United provinces of Agra and Oudh); pt.2 Report",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.105674",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1931 Vol.9 (cities Of The Bombay Presidency) Pt.1 Report, Pt.2 Statistical",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.56033",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1931 Vol.11 (burma) Pt.1 Report",
+        "contributor": ""
+      }
+    ]
+  },
+  "1941": {
+    "volumes_found": 33,
+    "high_dpi_300plus": 27,
+    "already_in_openindica": 0,
+    "total_pages_discovered": 0,
+    "top_3": [
+      {
+        "ia_id": "in.ernet.dli.2015.85472",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1941 Vol I",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.206265",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1941 Vol-xxiii Part-i",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.62753",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1941 Vol Xxii Jammu Kashmir State Part I",
+        "contributor": ""
+      }
+    ]
+  },
+  "1951": {
+    "volumes_found": 78,
+    "high_dpi_300plus": 44,
+    "already_in_openindica": 0,
+    "total_pages_discovered": 0,
+    "top_3": [
+      {
+        "ia_id": "in.ernet.dli.2015.101573",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1951 Vol Xii Assam Manipur And Tripura Part Ia",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.101575",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India 1951 Vol 4 Bombay Saurashtra And Kutch",
+        "contributor": ""
+      },
+      {
+        "ia_id": "in.ernet.dli.2015.98370",
+        "ppi": 600,
+        "pages": 0,
+        "title": "Census Of India, 1951 Vol. 1 Part. 2-b",
+        "contributor": ""
+      }
+    ]
+  }
+}

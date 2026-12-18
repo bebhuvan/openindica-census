@@ -1,0 +1,36 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Bulk data, raw scans, intermediate runs (never commit raw scans to code repo)
+data/
+*.pdf
+*.jp2
+*.tif
+*.tiff
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.zip
+*.parquet
+*.duckdb
+*.sqlite
+*.db
+!docs/**/*.png
+
+# OS & editor
+.DS_Store
+*.swp

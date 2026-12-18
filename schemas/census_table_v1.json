@@ -1,0 +1,81 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "page_class",
+    "printed_page_number",
+    "table_title",
+    "is_facing_spread_half",
+    "columns",
+    "rows",
+    "footnotes"
+  ],
+  "properties": {
+    "page_class": {
+      "type": "string",
+      "enum": [
+        "statistical_table_single",
+        "statistical_table_spread_verso",
+        "statistical_table_spread_recto",
+        "prose_with_inset_table",
+        "prose_only",
+        "blank_or_library_slip",
+        "front_matter_toc_or_map"
+      ]
+    },
+    "printed_page_number": {
+      "type": "string"
+    },
+    "table_title": {
+      "type": "string"
+    },
+    "is_facing_spread_half": {
+      "type": "string",
+      "enum": ["none", "verso_left", "recto_right"]
+    },
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["col_index", "printed_col_num", "header_path"],
+        "properties": {
+          "col_index": { "type": "integer" },
+          "printed_col_num": { "type": "string" },
+          "header_path": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["row_index", "row_type", "group_path", "row_label", "cells"],
+        "properties": {
+          "row_index": { "type": "integer" },
+          "row_type": {
+            "type": "string",
+            "enum": ["data", "subtotal", "total", "grand_total", "section_header"]
+          },
+          "group_path": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "row_label": { "type": "string" },
+          "cells": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "footnotes": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}
