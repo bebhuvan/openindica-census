@@ -7,7 +7,6 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -103,7 +102,7 @@ def run_one(cfg: dict[str, Any], doc: dict[str, Any], api_key: str, in_rate: flo
             "cost_usd": round(cost, 6),
             "score": score,
         }
-    except Exception as e:
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError, OSError) as e:
         return {
             "config": cfg["label"],
             "model": cfg["model"],
@@ -129,7 +128,7 @@ def main() -> None:
             new_results.append(res)
             sc = res.get("score") or {}
             print(
-                f"  {res['config']:30s} | {res['doc_id']:20s} | ok={str(res.get('ok')):5s} | "
+                f"  {res['config']:30s} | {res['doc_id']:20s} | ok={res.get('ok')!s:5s} | "
                 f"{res.get('latency_s', 0):5.1f}s | {sc.get('passed','-')}/{sc.get('total','-')} | "
                 f"${res.get('cost_usd', 0):.5f} | {res.get('error', '')[:45]}",
                 flush=True,

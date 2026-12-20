@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from openindica_census.llm_clients import GeminiHydrogenClient, MuseEmberClient
+from openindica_census.llm_clients import MuseEmberClient
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = json.loads((ROOT / "schemas" / "census_table_v1.json").read_text())

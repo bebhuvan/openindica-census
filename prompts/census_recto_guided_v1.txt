@@ -1,0 +1,12 @@
+This image is the RIGHT HALF (`recto_right`) of a two-page facing census spread (`page_class`: `"statistical_table_spread_recto"`, `is_facing_spread_half`: `"recto_right"`, `prose_text`: `""`).
+
+CRITICAL ALIGNMENT REQUIREMENT:
+Your `rows` output MUST contain EXACTLY {expected_rows} non-section rows aligned 1-to-1 row-for-row with the facing left (`verso_left`) page skeleton below:
+{verso_skeleton}
+
+Strict rules:
+- NEVER merge two rows or `(Males, Females)` columns into one cell with `" / "` (e.g. NEVER emit `"12·34 / 56·78"` or `"[illegible] / 11·11"`). Every entry in the verso skeleton corresponds to its own separate row at the same position.
+- Match `row_type` and `group_path` 1-to-1 with the verso skeleton; emit empty/nil rows (`".."`, `"......"`, or `""`) in place rather than skipping them so the row count equals {expected_rows}.
+- Set `row_label` to the label printed on this recto page if present, or `""` if row labels appear only on the facing verso page.
+- Preserve `Rs. a. p.` spacing, `·` raised mid-dots, `,,` dittos, `[illegible]`, and `"<val> [unsexed]"` / `"[spanned]"` for straddled pairs.
+- Output VALID JSON ONLY matching `census_table_v1` (`page_class`, `printed_page_number`, `table_title`, `is_facing_spread_half`, `prose_text`, `columns`, `rows`, `footnotes`).

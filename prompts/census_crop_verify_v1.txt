@@ -1,0 +1,9 @@
+This image is a zoomed 2x high-resolution verification crop of specific rows, an inner binding gutter, or disputed/errata cells from a Historical Census of India scan (with any relevant column header strip repeated at the top).
+
+Transcribe ONLY the rows and columns visibly present in this crop into VALID JSON matching the `census_table_v1` schema (`page_class`, `printed_page_number`, `table_title`, `is_facing_spread_half`, `prose_text` set to `""`, `columns`, `rows`, `footnotes`).
+Verification rules:
+- Inspect every digit, Victorian `·` raised mid-dot decimal, `Rs. a. p.` space-separated triple, `,,` ditto mark, and footnote symbol (`*`, `†`, `‡`, `‖`) pixel by pixel.
+- NEVER silently alter a printed number to make row or column totals agree; if an original print error is clearly legible, transcribe the printed digits verbatim.
+- Write `"[illegible]"` ONLY when ink blot, smudge, tear, or gutter clipping truly obscures the character.
+- For straddled unsexed figures centered across a `(Males, Females)` pair, emit `"<val> [unsexed]"` in the first column and `"[spanned]"` in the partner column.
+- Do NOT merge adjacent rows or columns with `" / "`.

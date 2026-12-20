@@ -1,0 +1,64 @@
+# OpenIndica-Census — Engineering Learning Log
+
+> **Last Verified:** 2026-12-18 (Pre-Flight Verification Gate on `variouscensusin05unkngoog`, *Census of the Bombay Presidency, 1872*, Part III)
+
+---
+
+## 1. Verified Root Causes Fixed Across the Pipeline
+
+1. **Invalid Qwen `page_class: "table"` (`15/40` baseline pages)**
+   - **Root Cause:** `USER_PROMPT_QWEN` omitted the 7-value `page_class` enum and Qwen outputs were accepted without schema validation.
+   - **Fix:** Externalized prompts to SHA-256-tracked templates under `prompts/` (`census_user_json_v2.txt` with explicit enum) + `validate_and_coerce_extraction` logging every coercion without mutating Stage 1 raw payloads. Result: **`0/51` invalid `page_class`** on Gate.
+
+2. **`_w2000` vs `_w3000` Coordinate Space Mismatch & Cropping Clips (`n0010`, `n0341–n0350`)**
+   - **Root Cause:** `PaddleOCR-VL-1.8` ran on `_w2000` (`~2315×3735`) scans while zoomed recovery crops opened `_w3000` (`~4630×7470`) and applied unscaled pixel `block_bbox` coords, cropping to the top-left quarter. Additionally, `make_col_row_tiles` clipped non-inset outer margins to tight Paddle bounds and split `Others.` mid-word on `n0342`, while `merge_band_tables` concatenated mismatched lower-band widths (`26` vs `27` cols on `n0348`) without column projection.
+   - **Fix:** Recorded `image_size` on `PaddlePageResult`, added `_resolve_paddle_scale` (auto-scaling sibling `_w2000 -> _w3000` boxes), kept `x_left=0..w` for full-page `make_col_row_tiles`, snapped `_choose_column_split_xs` onto heavy full-height superheader rules, added `_remap_band_rows_to_columns` in `merge_band_tables`, and dropped superfluous `1.5×` inflation on native `_w3000` crops.
+
+3. **Unpaired Facing Spreads (`7/17` baseline spreads) & Guided Retry Regressions (`n0324`)**
+   - **Root Cause:** VLMs tagged several recto halves as `"none"` or mis-tagged `"verso_left"` (`n0342`, `n0330`), preventing pairing; conversely, `tier1e_verso_guided_recto` replaced valid `99%` Qwen extractions when guided band merges emitted blank trailing rows (`n0324`).
+   - **Fix:** Updated `can_pair_facing_spread` (`stitch.py`) with structural invariants (`r_empty_lbl >= 0.85` facing populated verso, or continuous `printed_col_num` + structural cues), added DP anchor alignment, and guarded `_retry_mismatched_spreads` on empty rows, width mismatches, and pass-rate degradation. Result: **`100%` facing-spread pairing** across `318–337` and `340–359`.
+
+4. **Row-Shift Corruption in Zoomed Crops (`n0352 r24`) & False Print Errors (`n0347`, `n0351`)**
+   - **Root Cause:** `_match_crop_row_to_table_row` blindly trusted `expected_pos` when `row_label` was empty/generic (`""`, `Males`, `Females`, `Total`), shifting neighbor rows; Stage 2/1 errata verification checked full-page correlated errors or single spread halves (`n0351` logged false errata caused by `n0352`), and called `qwen4-max` unconditionally on `216` checks (`$3.00` on `20` pages).
+   - **Fix:** Replaced blind positional lookup with `col_map`-aware numeric cell-signature matching, implemented a cached **two-stage zoomed crop ladder** (`$0.001` Ember first → `qwen4-max` witness only when **all** participating spread halves confirm original anomalies without healing), and guarded `detect_cross_religion_groups` against partial subset religion sums.
+
+5. **Deterministic Arithmetic Coverage Gaps (`Rs. a. p.`, Multi-Block Totals, Cross-Tables, Unchecked)**
+   - **Root Cause:** Space-stripping corrupted `Rs. a. p.` currency (`12,487 12 6` -> `124,871,26`), empty `super_prefix` in `detect_split_total_groups` caused `86` false errata on `n0318`, multi-block `row_type="total"` accumulated prior blocks, straddled `[unsexed]`/`[spanned]` cells were stuffed into `Males`, and `checks == 0` returned `0.0` instead of `None`.
+   - **Fix:** Added rational `Rs. a. p.` parsing (`currency_unit="Rs.a.p."`), `detect_split_total_groups` non-empty prefix guard, `Total`/`Subtotal`/`Grand Total` block resets, `Total Males`/`Total Females`/`Grand Total` & `Approximate Sexual` rules, `vertical_entity_mf_total` `[Males, Females, Total]` checks, `reconcile_cross_tables` (`II.A <-> II.B`, `III.A <-> III.B`), and `check_printed_page_continuity`.
+
+---
+
+## 2. Pre-Flight Verification Gate Results (`variouscensusin05unkngoog`, 1872 Bombay)
+
+| Slice | Stage / Run | Pages | Invalid `page_class` | Assembled Tables | Math Checks Passed / Failed | Math Pass Rate | `[illegible]` Cells | Confirmed Print Errors | Cross-Table Checks (`II.A↔II.B`, `III.A↔III.B`) | Cost (USD) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| **`1–11`** *(Front matter, TOC, Errata, Fold-out summary)* | **Gate After** | 11 | **0 / 11** | 2 | **83 / 1** | **98.81%** | 2 | 0 | — | **$0.0508** (`$4.62/1k`) |
+| **`318–337`** *(Religion, `Rs.a.p.`, Cattle/Sheep spreads)* | Baseline Before | 20 | 9 / 20 | 10 | 1,505 / 164 | 90.17% | 16 *(s2)* | 366 *(bogus)* | — | `$0.6097` |
+| **`318–337`** | **Gate After** | 20 | **0 / 20** | **4** *(100% paired)* | **2,145 / 109** | **95.16%** | 15 | **19** *(all w/ crops)* | — | **$0.6430** (`$32.15/1k`) |
+| **`340–359`** *(Ultra-dense 27-col age & literacy % spreads)* | Baseline Before | 20 | 6 / 20 | 17 *(7/17 unpaired)* | 2,633 / 340 | 88.56% | 144 *(s2)* | 6 | — | `$0.4282` |
+| **`340–359`** | **Gate After** | 20 | **0 / 20** | **9** *(100% paired)* | **4,483 / 183** | **96.08%** | **65** | **16** *(all w/ crops)* | **3,207 pass** / 43 skip / 736 fail | **$1.1231** (`$56.16/1k`) |
+
+### Release Verification Checklist (Gate Bundles)
+- **All release bundles (`gate_1872_bombay_001_011`, `318_337`, `340_359`)** emitted and verified: `volume_metadata.json`, `pages.jsonl`, `volume_narrative.md`, per-table CSV/Parquet, unified `volume_tidy.parquet`, `volume.duckdb`, `volume.sqlite` (FTS5 `pages_fts`), Stata `volume_tidy.dta` (extended missing codes `.a`/`.b`/`.c`), multi-sheet `volume_tables.xlsx`, `datapackage.json`, `croissant.json`, `ddi_codebook.xml`, `CITATION.cff`, `geography_entities.csv`, 16-col `errata_ledger.csv` (0 missing crop thumbnails), `verification_report.html`, and **`MANIFEST.sha256` (`0` SHA-256 mismatches across 33 + 148 + 399 = 580 release files)**.
+- **Full 766-Page Cost Projection (`variouscensusin05unkngoog`):**
+  - Blended 51-page Gate rate (`$1.8169 / 51 = $0.0356/p`) projects **`~$27.29`**.
+  - Composition-weighted projection (~15 front/end pages at `$0.005/p`, ~550 standard census tables at `$0.032/p`, ~200 ultra-dense 27-col `%`/age tables at `$0.056/p`) projects **`~$28.88` (expected `$27–$32`; worst-case all-dense upper bound `~$43.00`)**.
+
+---
+
+## 5. Tier-2 Backup Switch (`gemini-4-hydrogen` Default, `--backup hydrogen|qwen|none`)
+
+- **Why switch from `qwen4-max` to `gemini-4-hydrogen`:**
+  - Across the 51-page Gate, `muse-ember-1.1` (546 calls across Tier 1 + all crops/tiles) cost only **`$0.4925` (`$9.66/1k` pages)**, whereas `qwen4-max` (75 calls) accounted for `68%–75%` of total spend (`$1.1797`) and **truncated into invalid JSON (`NONE`) on 4/12 full-page escalations** (`n0326`, `n0328`, `n0348`, `n0350`), while `n0344`/`n0346` escalated purely due to physically spine-trimmed `illegible_cells >= 5`.
+- **Empirical `thinkingConfig` Probe & Live Spot-Verification (`n0326`, `n0348`, `n0350`, + crop):**
+  - `thinkingLevel="minimal"` returns HTTP 400 on `gemini-4-hydrogen`; **`thinkingLevel="low"`** cuts `thoughtsTokenCount` **5.6×** (`466` vs `2,600` default) and latency **2.9×** (`4.0s` vs `11.7s`).
+  - On the 3 hardest Gate pages where `qwen4-max` returned `PARSE_FAIL`:
+    - `n0326` (15-col): Ember `43/60 (71.7%)` → Hydrogen `48/60 (80.0%, +8.3 pp)`, `0 wm`, `$0.1076` (live).
+    - `n0348` (27-col): Ember 2D-tiled `106/141 (75.2%, 62r)` vs Hydrogen `83/101 (82.2%, 51r)`, `0 wm`, `$0.1889` (`_is_better_table` protects full row count).
+    - `n0350` (27-col): Ember `77/127 (60.6%, 1 wm)` → Hydrogen `85/130 (65.4%, +4.8 pp, 0 wm, 0 ill)`, `$0.0930` (live).
+    - Zoomed errata crop (`n0318_fail_r29.jpg`): `parsed=True`, `STOP`, `13.1s`, `$0.0304` (live).
+- **Tightened Escalation Policy (`pipeline.py`, `cli.py`):**
+  - Default `--backup hydrogen` (alternatives: `--backup qwen`, `--backup none`).
+  - Full-page Tier-2 escalation triggers **only** on `pass_rate < 0.85` or `width_mismatches > 3` (dropping `illegible_cells >= 5`), cutting full-page escalations on the 51-page Gate in half (`12/51 -> 6/51`).
+  - `GeminiHydrogenClient` now defaults to `thinking_level="low"` and reports true live `:generateContent` pricing (`$1.50/$7.50` per 1M tokens).
+

@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from openindica_census.export import export_table_bundle
-from openindica_census.pipeline import run_volume
+from openindica_census.pipeline import assemble_volume, extract_volume, run_volume
 from openindica_census.reconcile import reconcile_table
 
 app = typer.Typer(help="OpenIndica-Census: scholarly archival census digitization & reconciliation.")
@@ -36,7 +36,11 @@ def reconcile(
     tbl.add_row("Illegible cells", str(len(report.illegible_cells)))
     tbl.add_row("Checks passed", str(report.passed))
     tbl.add_row("Checks failed", str(report.failed))
-    tbl.add_row("Pass rate", f"{report.pass_rate * 100:.2f}%")
+    tbl.add_row("Status", report.status)
+    tbl.add_row(
+        "Pass rate",
+        "unchecked" if report.pass_rate is None else f"{report.pass_rate * 100:.2f}%",
+    )
     console.print(tbl)
 
     if report.failed:
@@ -66,6 +70,95 @@ def export(
     console.print_json(data=result)
 
 
+@app.command("extract-volume")
+def extract_volume_cmd(
+    ia_id: Annotated[
+        str, typer.Argument(help="Internet Archive identifier (e.g. variouscensusin05unkngoog).")
+    ],
+    start_page: Annotated[int, typer.Option("--start", help="First scan page (inclusive).")],
+    end_page: Annotated[int, typer.Option("--end", help="Last scan page (inclusive).")],
+    out_dir: Annotated[Path, typer.Option("--out", "-o", help="Output working & Stage 1 directory.")],
+    workers: Annotated[int, typer.Option("--workers", "-w", help="Concurrent Ember workers.")] = 4,
+    band_split: Annotated[
+        bool, typer.Option("--band-split/--no-band-split", help="Enable Ember 2x band-split guardrail.")
+    ] = True,
+    backup: Annotated[
+        str,
+        typer.Option(
+            "--backup",
+            help="Tier-2 full-page fallback & zoomed errata witness: helium, hydrogen, qwen, or none.",
+        ),
+    ] = "hydrogen",
+    qwen_escalation: Annotated[
+        bool,
+        typer.Option(
+            "--qwen/--no-qwen",
+            help="Deprecated alias; pass --no-qwen to disable backup escalation (prefer --backup).",
+        ),
+    ] = True,
+    paddle: Annotated[
+        bool, typer.Option("--paddle/--no-paddle", help="Enable PaddleOCR-VL-1.8 layout & witness.")
+    ] = True,
+    gutter_recovery: Annotated[
+        bool, typer.Option("--gutter/--no-gutter", help="Enable _w3000 edge-gutter [illegible] recovery.")
+    ] = True,
+    surgical_row_crops: Annotated[
+        bool,
+        typer.Option("--row-crops/--no-row-crops", help="Enable surgical 2x row-band recovery crops."),
+    ] = True,
+    stitch_continuations: Annotated[
+        bool, typer.Option("--stitch-cont/--no-stitch-cont", help="Pass through continuation mode for Stage 1 errata verification.")
+    ] = True,
+    overwrite: Annotated[
+        bool, typer.Option("--overwrite", help="Re-extract pages even if checkpoints already exist.")
+    ] = False,
+) -> None:
+    """Stage 1 only: extract scans and write immutable per-page checkpoints & proof crops."""
+    records = extract_volume(
+        ia_id=ia_id,
+        start_page=start_page,
+        end_page=end_page,
+        out_dir=out_dir,
+        workers=workers,
+        enable_band_split=band_split,
+        enable_qwen_escalation=qwen_escalation,
+        backup_model="none" if not qwen_escalation else backup,
+        enable_paddle=paddle,
+        enable_gutter_recovery=gutter_recovery,
+        enable_surgical_row_crops=surgical_row_crops,
+        stitch_continuations=stitch_continuations,
+        overwrite=overwrite,
+    )
+    console.print_json(data={"ia_id": ia_id, "pages_extracted": len(records), "out_dir": str(out_dir)})
+
+
+@app.command("assemble-volume")
+def assemble_volume_cmd(
+    ia_id: Annotated[
+        str, typer.Argument(help="Internet Archive identifier (e.g. variouscensusin05unkngoog).")
+    ],
+    out_dir: Annotated[Path, typer.Option("--out", "-o", help="Working directory with Stage 1 pages/.")],
+    start_page: Annotated[
+        int | None, typer.Option("--start", help="Optional first scan page filter (inclusive).")
+    ] = None,
+    end_page: Annotated[
+        int | None, typer.Option("--end", help="Optional last scan page filter (inclusive).")
+    ] = None,
+    stitch_continuations: Annotated[
+        bool, typer.Option("--stitch-cont/--no-stitch-cont", help="Stitch vertical multi-page continuations.")
+    ] = True,
+) -> None:
+    """Stage 2 ($0 API cost): assemble, reconcile, and export release artifacts from Stage 1."""
+    qa = assemble_volume(
+        ia_id=ia_id,
+        out_dir=out_dir,
+        start_page=start_page,
+        end_page=end_page,
+        stitch_continuations=stitch_continuations,
+    )
+    console.print_json(data=qa)
+
+
 @app.command("run-volume")
 def run_volume_cmd(
     ia_id: Annotated[str, typer.Argument(help="Internet Archive identifier (e.g. variouscensusin05unkngoog).")],
@@ -74,10 +167,28 @@ def run_volume_cmd(
     out_dir: Annotated[Path, typer.Option("--out", "-o", help="Output working & release directory.")],
     workers: Annotated[int, typer.Option("--workers", "-w", help="Concurrent Ember workers.")] = 4,
     band_split: Annotated[bool, typer.Option("--band-split/--no-band-split", help="Enable Ember 2x band-split guardrail.")] = True,
-    qwen_escalation: Annotated[bool, typer.Option("--qwen/--no-qwen", help="Enable surgical Qwen4-Max Tier-2 escalation.")] = True,
+    backup: Annotated[
+        str,
+        typer.Option(
+            "--backup",
+            help="Tier-2 full-page fallback & zoomed errata witness: helium, hydrogen, qwen, or none.",
+        ),
+    ] = "hydrogen",
+    qwen_escalation: Annotated[
+        bool,
+        typer.Option(
+            "--qwen/--no-qwen",
+            help="Deprecated alias; pass --no-qwen to disable backup escalation (prefer --backup).",
+        ),
+    ] = True,
     stitch_continuations: Annotated[bool, typer.Option("--stitch-cont/--no-stitch-cont", help="Stitch vertical multi-page continuations.")] = True,
+    paddle: Annotated[bool, typer.Option("--paddle/--no-paddle", help="Enable PaddleOCR-VL-1.8 layout & witness.")] = True,
+    gutter_recovery: Annotated[bool, typer.Option("--gutter/--no-gutter", help="Enable _w3000 edge-gutter recovery.")] = True,
+    surgical_row_crops: Annotated[bool, typer.Option("--row-crops/--no-row-crops", help="Enable surgical 2x row-band recovery crops.")] = True,
+    stage2_only: Annotated[bool, typer.Option("--stage2-only", help="Skip Stage 1 extraction and run Stage 2 assembly only ($0).")] = False,
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Re-extract pages even if checkpoints already exist.")] = False,
 ) -> None:
-    """Run the full resumable Ember-first tiered volume pipeline and emit scholarly Parquet/DuckDB/CSV release."""
+    """Run Stage 1 extraction (unless --stage2-only) followed by Stage 2 scholarly export."""
     qa = run_volume(
         ia_id=ia_id,
         start_page=start_page,
@@ -86,7 +197,13 @@ def run_volume_cmd(
         workers=workers,
         enable_band_split=band_split,
         enable_qwen_escalation=qwen_escalation,
+        backup_model="none" if not qwen_escalation else backup,
         stitch_continuations=stitch_continuations,
+        enable_paddle=paddle,
+        enable_gutter_recovery=gutter_recovery,
+        enable_surgical_row_crops=surgical_row_crops,
+        stage2_only=stage2_only,
+        overwrite=overwrite,
     )
     console.print_json(data=qa)
 

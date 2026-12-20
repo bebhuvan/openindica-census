@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,6 +25,7 @@ from dotenv import load_dotenv
 from PIL import Image
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 TEST_IMG = ROOT / "data" / "canary_experiments" / "crop_kamal_khan.png"
@@ -94,13 +96,12 @@ def probe_one(model: str, b64: str, api_key: str) -> dict[str, Any]:
             s = content.strip()
             if "```" in s:
                 s = s.split("```")[1]
-                if s.startswith("json"):
-                    s = s[4:]
+                s = s.removeprefix("json")
             obj = json.loads(s.strip())
             cells = obj.get("cells")
             exact = cells == TRUTH
-        except Exception:
-            pass
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            logger.debug("Could not parse JSON cells for %s: %s", model, exc)
         return {
             "model": model,
             "vision_ok": True,
@@ -115,7 +116,7 @@ def probe_one(model: str, b64: str, api_key: str) -> dict[str, Any]:
             "completion_tokens": usage.get("completion_tokens"),
             "raw_snippet": content[:180],
         }
-    except Exception as e:
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
         return {"model": model, "vision_ok": False, "error": str(e)[:250], "latency_s": round(time.perf_counter() - t0, 2)}
 
 
@@ -129,8 +130,8 @@ def main() -> None:
             res = f.result()
             results.append(res)
             print(
-                f"{res['model']:48s} | vision={str(res.get('vision_ok')):5s} | "
-                f"exact={str(res.get('exact_kamal_khan')):5s} | {res.get('latency_s', 0):5.2f}s | "
+                f"{res['model']:48s} | vision={res.get('vision_ok')!s:5s} | "
+                f"exact={res.get('exact_kamal_khan')!s:5s} | {res.get('latency_s', 0):5.2f}s | "
                 f"reason_chars={res.get('reasoning_chars', 0):4d} | cells={res.get('cells') or res.get('error', '')[:60]}",
                 flush=True,
             )

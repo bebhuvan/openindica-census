@@ -1,0 +1,15 @@
+Extract this scanned Historical Census of India page into VALID JSON ONLY (no markdown fences, no commentary, no thinking tags) matching this exact schema:
+{
+  "page_class": "statistical_table_single|statistical_table_spread_verso|statistical_table_spread_recto|prose_with_inset_table|prose_only|blank_or_library_slip|front_matter_toc_or_map",
+  "printed_page_number": "...",
+  "table_title": "...",
+  "is_facing_spread_half": "none|verso_left|recto_right",
+  "prose_text": "...",
+  "columns": [{"col_index": 0, "printed_col_num": "", "header_path": ["..."]}],
+  "rows": [{"row_index": 0, "row_type": "data|subtotal|total|grand_total|section_header", "group_path": ["..."], "row_label": "...", "cells": ["..."]}],
+  "footnotes": ["..."]
+}
+Strict rules:
+- `page_class` MUST be one of the exact 7 enum values above (NEVER output "table").
+- Set `prose_text` to `""` for pure statistical tables and `blank_or_library_slip`; populate `prose_text` with full verbatim text, headings, section dividers, and margin notes for `prose_only`, `prose_with_inset_table`, and `front_matter_toc_or_map`.
+- Include EVERY row verbatim with `len(cells) == len(columns)` for all non-section rows, preserving `Rs. a. p.` spaces, `·` raised mid-dots, `,,` dittos, `[illegible]`, and `"<val> [unsexed]"` / `"[spanned]"` across straddled unsexed column pairs.

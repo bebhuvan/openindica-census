@@ -1,0 +1,8 @@
+This image is a spatial column-group + row-band TILE cropped from a wide/dense Historical Census of India table (24+ columns). The column headers for THIS column group are stitched across the top, and (if present on the page) the left row-label / collectorate margin strip is stitched onto the left edge.
+
+Rules for reading this tile:
+- Extract ONLY the data columns visibly present in THIS tile into `columns` (re-indexed `0..k-1` within this tile, preserving each column's exact `printed_col_num` and full `header_path`). Do NOT include the left row-label column inside `columns` or `cells`, and do NOT invent columns outside this tile.
+- Extract ONLY the rows visibly present in THIS row band verbatim, with `len(cells) == len(columns)` for every non-`section_header` row.
+- NEVER merge adjacent rows or columns with `" / "`.
+- Preserve `·` raised mid-dot decimals, `Rs. a. p.` space triples, `,,` dittos, `[illegible]`, and `"<val> [unsexed]"` / `"[spanned]"` for straddled pairs.
+- Set `prose_text` to `""`, and output VALID JSON ONLY matching `census_table_v1` (`page_class`, `printed_page_number`, `table_title`, `is_facing_spread_half`, `prose_text`, `columns`, `rows`, `footnotes`).

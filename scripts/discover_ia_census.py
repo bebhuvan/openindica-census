@@ -10,7 +10,6 @@ chronological catalogs to catalogs/census_master_<year>.json.
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any
 

@@ -32,9 +32,9 @@
 ## 2. Verified Knobs & Traps (Per Provider)
 
 ### Meta `muse-ember-1.1`
-- **`reasoning_effort="minimal"` (REQUIRED):** Omitting it defaults to `"max"` (10,000+ hidden thinking tokens, 38s+ latency).
-- **`temperature=0.0`, `detail="high"`, strict `json_schema`:** Produced **109/110** on `G1` (preserving the 1872 print error `61` AND nailing both hard digits `246` and `213`), **87/88** on `G4`, and **8.3s average latency** at **~\$1.53 / 1,000 dense pages**.
-- **Rate limit:** 150 RPM / 3M TPM — handles full-volume parallel runs cleanly.
+- **`reasoning_effort="minimal"` (REQUIRED):** Omitting it defaults to `"max"` (10,000+ hidden thinking tokens, 38s+ latency). Leave `max_tokens` unset and set `prompt_cache_retention="in_memory"` with prompts externalized under `prompts/` (`SHA-256` tracked).
+- **`temperature=0.0`, `detail="high"`, strict `json_schema`:** Produced **109/110** on `G1`, **87/88** on `G4`, and **8.3s** avg latency.
+- **Rate limit:** 150 RPM / 3M TPM with 429/5xx exponential backoff + jitter.
 
 ### NVIDIA NIM (`build.nvidia.com` — Free Tier)
 - **Concurrency / Rate Limit Trap:** Bursting `>= 6` concurrent requests triggers immediate `429 Too Many Requests`. **Always pace NIM workers at `max_workers=2` with exponential backoff.**
@@ -57,19 +57,24 @@
 - **Endpoint:** `https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions` (`\$1.50` in / `\$4.50` out per 1M tokens).
 - **`enable_thinking: false` (REQUIRED):** Strictly dominated `enable_thinking: true` across every metric — **#1 highest score on the 14-column Victorian mid-dot `%` table (`G2`: 59/62)**, **88/88** on `G4`, **3/3** on `G3`, **2× faster** (26.3s vs 50.6s), **37% cheaper** (\$0.1349 vs \$0.2154), and **39% cheaper than `gemini-4-hydrogen` Batch** (\$0.2214). With `enable_thinking: true`, `G2` truncated into a JSON parse failure.
 
-### Google `gemini-4-hydrogen`
-- **Schema Trap:** `v1beta` `responseSchema` rejects `additionalProperties: false` — always strip it recursively (handled automatically in `GeminiHydrogenClient`).
-- **Role:** Highest accuracy across every single archetype (including **58/62** on the 14-column Victorian mid-dot percentage table `G2` and **88/88** on `G4`), at ~24× the cost of `muse-ember-1.1`. Use strictly via **Batch API (50% off)** for **Tier-2 escalation** and ultra-dense 12–20 column spreads.
+### Google `gemini-4-hydrogen` & `gemini-helium`
+- **Schema Trap:** `v1beta` `responseSchema` rejects `additionalProperties: false` — always strip it recursively (handled automatically in `GeminiHydrogenClient` / `GeminiHeliumClient`). API key is passed via `x-goog-api-key` header.
+- **Thinking Knob (`thinkingConfig`):**
+  - `gemini-4-hydrogen`: `thinkingLevel="minimal"` returns HTTP 400; use `thinkingLevel="low"` (verified live on `n0319` crop: `705` thinking tokens, `6.15s`, `$0.0150`, `parsed=True`).
+  - `gemini-helium` *(released 2026-12-18)*: **supports `thinkingLevel="minimal"`** (`0` thinking tokens, `4.87s`, `$0.0098` on `n0319` crop, `parsed=True` — 35% cheaper than `hydrogen(low)` and cheaper than `qwen4-max` crops). Pipeline uses `thinking_level="low"` on full-page Tier-2 escalations and `thinking_level="minimal"` on Stage-B zoomed errata crops.
+- **Pricing & Role:** Live `:generateContent` rates (`\$1.50` in / `\$0.075` implicit cached in / `\$7.50` out incl. thinking per 1M tokens; Batch/Flex 50% off is `\$0.75 / \$3.75`) for both `gemini-4-hydrogen` (`--backup hydrogen`, default) and `gemini-helium` (`--backup helium`). Strictly gated for hard pages (`pass_rate < 0.85`, `width_mismatches > 3`, or Tier-1 parse failure) and Stage-B zoomed errata corroboration.
 
 ---
 
-## 3. Production Model Routing Policy
+## 3. Hardened Tiered Production Routing (`pipeline.py`)
 
-| Task / Page Class | Primary Model (Tier 1) | Free / Low-Cost Cross-Check | Tier-2 Escalation (on Math Fail) |
-|---|---|---|---|
-| **Page-Class Router / Blank & Barcode Slip Filter (`G6`)** | `qwen/qwen4-35b-a3b` (`nothink`, NIM **FREE**, 1.8s) or `muse-ember-1.1` (2.2s) | — | — |
-| **Narrative Prose & Reports (`G5`)** | `muse-ember-1.1` (`minimal`, 4.6s, ~\$0.70/1k pp.) | `qwen/qwen4-35b-a3b` (`nothink`, **FREE**) | `gemini-4-hydrogen` (Batch) only if `[illegible]` > 5 |
-| **Standard & Post-1951 Tables (≤10 cols, `G1`, `G4`)** | `muse-ember-1.1` (strict `json_schema`, 8–11s, ~\$1.50/1k pp.) | `qwen/qwen4-35b-a3b` (`nothink`, **FREE**) on flagged rows | 1) Ember 2× crop+sharpen → 2) `gemini-4-hydrogen` (Batch) |
-| **Mixed Prose + Inset Tables (`G3`)** | `muse-ember-1.1` (strict `json_schema`, 7.8s, 3/3) | — | `gemini-4-hydrogen` (Batch) |
-| **Dense Wide Tables (12–20 cols, Victorian `·` decimals, `G2`, facing spreads)** | `muse-ember-1.1` (strict `json_schema`) + deterministic math check | — | **`qwen4-max` (`enable_thinking=False`)** primary (fastest, cheapest, #1 on `G2` 59/62) → `gemini-4-hydrogen` (Batch) tie-breaker |
-| **Confirmed Print-Error Arbitration (`errata_ledger.csv`)** | Two-model agreement (`muse-ember-1.1` 2× crop + `qwen4-max` `nothink` or `gemini-4-hydrogen`) + two-way math proof | `qwen/qwen4-35b-a3b` or `minimax-m3.1-flash` crop tie-breaker (**FREE**) | Human spot-check with 1-click zoomed crop |
+| Stage / Trigger | Primary Engine | Escalation / Recovery Rule |
+|---|---|---|
+| **Layout & `$0` Witness** | `PaddleOCR-VL-1.8` (`pages/paddle/`) | Provides layout `block_bbox` (auto-scaled from `_w2000` to `_w3000`) for inset-table cropping and `$0` cross-checks |
+| **Tier 1 (Every Scan)** | `muse-ember-1.1` (`minimal`, strict JSON schema) | Exact 7-enum `page_class` prompt + Stage 2 deterministic coercion & `post_processing` log |
+| **Tier 1b (Dense / Truncated)** | Ember on layout-aware crops | `cols >= 24` or (`>=18 cols & >=45 rows`) → 2D `(row_band × col_group)` tiles snapping splits onto heavy superheader rules; otherwise 2-band header-stitched split (`_remap_band_rows_to_columns` prevents width shifts) |
+| **Tier 1c (`[illegible]` Recovery)** | Ember on native `_w3000` gutter/row crops | Lazy high-res `_w3000` fetch; crops inner gutter or damaged cells before emitting `[illegible]` |
+| **Tier 1d (Localized Math Fail)** | Ember on 2× surgical row-band crops | Up to 3 row clusters (including up to 8 constituent subtotal rows); row matching via `col_map` numeric signature + `cand_rep.failed < cur_rep.failed` |
+| **Tier 1e (Spread Mismatch / Col Gap)** | Ember verso-guided recto / verso 2D retry | Fires when paired spread has row mismatch, `' / '` slash-merged cells, or gutter `printed_col_num` gap; guarded against blank tail rows / width regression |
+| **Tier 2 (Full-Page Escalation)** | `gemini-4-hydrogen` (`thinkingLevel="low"`, default `--backup hydrogen`; or `--backup qwen` / `--backup none`) | Strictly gated: `pass_rate < 0.85` or `width_mismatches > 3` (no full-page trigger on spine-bound `illegible_cells`) |
+| **Tier 2 Zoomed Errata Ladder** | Ember 2× crop (`$0.001`) → `--backup` witness (`gemini-4-hydrogen` default) | Cached per `(scan_page, row_band, cols)`; atomic across participating halves (`verso`+`recto`); calls backup witness **only** when Ember confirms original failing digits across all halves |

@@ -1,7 +1,8 @@
 """Vision-Language Model clients enforcing OpenIndica empirical invariants.
 
 Key invariants (verified in OpenIndica EMBER_PLAYBOOK.md & OpenIndica-Census MODEL_ROUTING.md):
-- Muse Ember 1.1: ALWAYS set reasoning_effort="minimal" explicitly, temperature=0.0, detail="high".
+- Muse Ember 1.1: ALWAYS set reasoning_effort="minimal" explicitly, temperature=0.0, detail="high",
+  and prompt_cache_retention="in_memory", keeping max_tokens unset.
 - Adaptive half-page band-splitting: When a dense/wide table triggers finish_reason=="length"
   or has low math pass rate due to the ~4,049 visual-token cap, split the page into overlapping
   top/bottom bands (stitching the column header strip onto the bottom band) so EACH band gets
@@ -14,12 +15,16 @@ Key invariants (verified in OpenIndica EMBER_PLAYBOOK.md & OpenIndica-Census MOD
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import io
 import json
 import os
+import random
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
@@ -27,11 +32,17 @@ import httpx
 from dotenv import load_dotenv
 from PIL import Image, ImageFilter
 
+from openindica_census.stitch import merge_band_tables
+
 load_dotenv()
+
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 @dataclass
 class ExtractionResult:
+    """Structured VLM response with cost, usage, and Layer 3 provenance metadata."""
+
     model: str
     content: str
     parsed_json: dict[str, Any] | None
@@ -43,6 +54,58 @@ class ExtractionResult:
     latency_s: float
     cost_usd: float
     raw_response: dict[str, Any]
+    raw_output_sha256: str = ""
+    endpoint: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+    extracted_at: str = ""
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _utc_iso_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sleep_backoff(attempt: int, base_delay: float = 2.0, retry_after: str | None = None) -> None:
+    delay = min(30.0, base_delay * (2**attempt))
+    if retry_after:
+        with contextlib.suppress(ValueError):
+            delay = max(delay, min(60.0, float(retry_after.strip())))
+    jitter = random.uniform(0.0, 0.4 * (2**attempt))
+    time.sleep(delay + jitter)
+
+
+def _post_with_retry(
+    client: httpx.Client,
+    url: str,
+    payload: dict[str, Any],
+    max_retries: int = 4,
+    base_delay: float = 2.0,
+) -> tuple[httpx.Response, float]:
+    """POST JSON payload with exponential backoff + jitter on 429/5xx and transient httpx errors."""
+    for attempt in range(max_retries):
+        t0 = time.perf_counter()
+        try:
+            resp = client.post(url, json=payload)
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt >= max_retries - 1:
+                raise
+            _sleep_backoff(attempt, base_delay=base_delay)
+            continue
+
+        latency = time.perf_counter() - t0
+        if resp.status_code in RETRYABLE_STATUS_CODES and attempt < max_retries - 1:
+            _sleep_backoff(
+                attempt,
+                base_delay=base_delay,
+                retry_after=resp.headers.get("Retry-After"),
+            )
+            continue
+        resp.raise_for_status()
+        return resp, latency
+    raise RuntimeError(f"Exhausted {max_retries} retries calling {url}")
 
 
 def extract_json_robust(text: str) -> dict[str, Any] | None:
@@ -72,6 +135,7 @@ def encode_pil_image(
     upscale: float = 1.0,
     sharpen: bool = False,
 ) -> tuple[str, tuple[int, int]]:
+    """Encode a PIL Image to base64 after optional Lanczos upscaling and unsharp masking."""
     work = img.convert("RGB")
     if upscale != 1.0:
         new_size = (round(work.width * upscale), round(work.height * upscale))
@@ -129,36 +193,6 @@ def make_header_stitched_bands(
         return top_band, bottom_band
 
 
-def merge_band_tables(top: dict[str, Any], bottom: dict[str, Any]) -> dict[str, Any]:
-    """Merge top-half and bottom-half extracted tables, deduplicating overlapping rows."""
-    top_rows = list(top.get("rows") or [])
-    bot_rows = list(bottom.get("rows") or [])
-
-    # Deduplicate overlap by (row_label_lower, tuple(cells)) against last 8 rows of top
-    seen_tail = {
-        (str(r.get("row_label", "")).strip().lower(), tuple(str(c).strip() for c in (r.get("cells") or [])))
-        for r in top_rows[-10:]
-    }
-    merged_rows = list(top_rows)
-    for r in bot_rows:
-        sig = (
-            str(r.get("row_label", "")).strip().lower(),
-            tuple(str(c).strip() for c in (r.get("cells") or [])),
-        )
-        if sig in seen_tail:
-            continue
-        merged_rows.append(r)
-
-    # Re-index sequentially
-    for idx, r in enumerate(merged_rows):
-        r["row_index"] = idx
-
-    merged = dict(top)
-    merged["rows"] = merged_rows
-    merged["footnotes"] = list(dict.fromkeys(list(top.get("footnotes") or []) + list(bottom.get("footnotes") or [])))
-    return merged
-
-
 class MuseEmberClient:
     """Meta Muse Ember 1.1 client with strict archival guardrails and retry/backoff."""
 
@@ -172,10 +206,14 @@ class MuseEmberClient:
         base_url: str | None = None,
         model: str | None = None,
         timeout: float = 120.0,
+        max_retries: int = 4,
     ) -> None:
         self.api_key = api_key or os.environ["META_API_KEY"]
-        self.base_url = (base_url or os.environ.get("META_API_BASE_URL", "https://api.meta.ai/v1")).rstrip("/")
+        self.base_url = (
+            base_url or os.environ.get("META_API_BASE_URL", "https://api.meta.ai/v1")
+        ).rstrip("/")
         self.model = model or os.environ.get("META_MODEL", "muse-ember-1.1")
+        self.max_retries = max_retries
         self._client = httpx.Client(
             headers={
                 "Authorization": f"Bearer {self.api_key}",
@@ -199,12 +237,14 @@ class MuseEmberClient:
         schema_name: str = "census_extraction",
         detail: str = "high",
         reasoning_effort: str = "minimal",
-        max_retries: int = 3,
+        max_retries: int | None = None,
     ) -> ExtractionResult:
+        endpoint = f"{self.base_url}/chat/completions"
         payload: dict[str, Any] = {
             "model": self.model,
             "temperature": 0.0,
             "reasoning_effort": reasoning_effort,
+            "prompt_cache_retention": "in_memory",
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {
@@ -232,18 +272,8 @@ class MuseEmberClient:
                 },
             }
 
-        resp = None
-        t0 = time.perf_counter()
-        for attempt in range(max_retries):
-            t0 = time.perf_counter()
-            resp = self._client.post(f"{self.base_url}/chat/completions", json=payload)
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
-                time.sleep(2.0 * (attempt + 1))
-                continue
-            resp.raise_for_status()
-            break
-        assert resp is not None
-        latency = time.perf_counter() - t0
+        retries = max_retries if max_retries is not None else self.max_retries
+        resp, latency = _post_with_retry(self._client, endpoint, payload, max_retries=retries)
         data = resp.json()
 
         choice = data["choices"][0]
@@ -263,7 +293,16 @@ class MuseEmberClient:
             + (out_tok / 1e6) * self.OUT_RATE
         )
 
-        parsed = extract_json_robust(content) if (json_schema is not None and content.strip()) else None
+        parsed = (
+            extract_json_robust(content) if (json_schema is not None and content.strip()) else None
+        )
+        params = {
+            "reasoning_effort": reasoning_effort,
+            "temperature": 0.0,
+            "detail": detail,
+            "prompt_cache_retention": "in_memory",
+            "response_format": schema_name if json_schema is not None else None,
+        }
 
         return ExtractionResult(
             model=self.model,
@@ -277,6 +316,34 @@ class MuseEmberClient:
             latency_s=round(latency, 3),
             cost_usd=round(cost, 6),
             raw_response=data,
+            raw_output_sha256=_sha256_text(content),
+            endpoint=endpoint,
+            params=params,
+            extracted_at=_utc_iso_now(),
+        )
+
+    def extract_pil_image(
+        self,
+        image: Image.Image,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str = "census_extraction",
+        detail: str = "high",
+        reasoning_effort: str = "minimal",
+        upscale: float = 1.0,
+        sharpen: bool = False,
+    ) -> ExtractionResult:
+        """Extract structured JSON from an in-memory PIL image."""
+        b64, _ = encode_pil_image(image, fmt="WEBP", quality=92, upscale=upscale, sharpen=sharpen)
+        return self._call_b64(
+            b64,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=json_schema,
+            schema_name=schema_name,
+            detail=detail,
+            reasoning_effort=reasoning_effort,
         )
 
     def extract_image(
@@ -292,6 +359,7 @@ class MuseEmberClient:
         upscale: float = 1.0,
         sharpen: bool = False,
     ) -> ExtractionResult:
+        """Load `image_path` (with optional crop/upscale/sharpen) and run Muse Ember extraction."""
         b64, _ = encode_image_webp(
             image_path, crop_box_px=crop_box_px, upscale=upscale, sharpen=sharpen
         )
@@ -312,52 +380,77 @@ class MuseEmberClient:
         user_prompt: str,
         json_schema: dict[str, Any],
         schema_name: str = "census_extraction",
+        paddle_blocks: list[dict[str, Any]] | None = None,
+        n_bands: int = 2,
     ) -> ExtractionResult:
-        """Split a dense/truncated page into 2 header-stitched bands for 2x visual resolution."""
-        top_im, bot_im = make_header_stitched_bands(image_path)
-        top_b64, _ = encode_pil_image(top_im, fmt="WEBP", quality=92)
-        bot_b64, _ = encode_pil_image(bot_im, fmt="WEBP", quality=92)
+        """Split a dense/truncated page into header-stitched bands for 2x visual resolution."""
+        from openindica_census.tiling import make_header_stitched_bands as layout_bands
 
-        r_top = self._call_b64(
-            top_b64,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt + " (This is the TOP HALF of the page; extract all visible rows.)",
-            json_schema=json_schema,
-            schema_name=schema_name,
-        )
-        r_bot = self._call_b64(
-            bot_b64,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt + " (This is the BOTTOM HALF of the page with the column header repeated at top; extract all visible rows.)",
-            json_schema=json_schema,
-            schema_name=schema_name,
-        )
-        merged = merge_band_tables(r_top.parsed_json or {}, r_bot.parsed_json or {})
+        bands = layout_bands(image_path, n_bands=n_bands, paddle_blocks=paddle_blocks)
+        band_results: list[ExtractionResult] = []
+        for idx, (band_im, _spec) in enumerate(bands):
+            b64, _ = encode_pil_image(band_im, fmt="WEBP", quality=92)
+            pos_note = (
+                f" (This is band {idx + 1} of {n_bands} of the page"
+                + ("; the column header strip is repeated at the top" if idx > 0 else "")
+                + "; extract all visible rows.)"
+            )
+            band_results.append(
+                self._call_b64(
+                    b64,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt + pos_note,
+                    json_schema=json_schema,
+                    schema_name=schema_name,
+                )
+            )
+
+        merged = band_results[0].parsed_json or {}
+        for r_next in band_results[1:]:
+            merged = merge_band_tables(merged, r_next.parsed_json or {})
+
+        merged_content = json.dumps(merged, ensure_ascii=False)
         return ExtractionResult(
-            model=f"{self.model}:band_split_2x",
-            content=json.dumps(merged, ensure_ascii=False),
+            model=f"{self.model}:band_split_{n_bands}x",
+            content=merged_content,
             parsed_json=merged,
-            finish_reason="stop" if (r_top.finish_reason == "stop" and r_bot.finish_reason == "stop") else "length",
-            input_tokens=r_top.input_tokens + r_bot.input_tokens,
-            output_tokens=r_top.output_tokens + r_bot.output_tokens,
-            cached_tokens=r_top.cached_tokens + r_bot.cached_tokens,
-            reasoning_tokens=r_top.reasoning_tokens + r_bot.reasoning_tokens,
-            latency_s=round(r_top.latency_s + r_bot.latency_s, 3),
-            cost_usd=round(r_top.cost_usd + r_bot.cost_usd, 6),
-            raw_response={"band_split": True},
+            finish_reason="stop"
+            if all(r.finish_reason == "stop" for r in band_results)
+            else "length",
+            input_tokens=sum(r.input_tokens for r in band_results),
+            output_tokens=sum(r.output_tokens for r in band_results),
+            cached_tokens=sum(r.cached_tokens for r in band_results),
+            reasoning_tokens=sum(r.reasoning_tokens for r in band_results),
+            latency_s=round(sum(r.latency_s for r in band_results), 3),
+            cost_usd=round(sum(r.cost_usd for r in band_results), 6),
+            raw_response={
+                "band_split": n_bands,
+                "band_raw_output_sha256": [r.raw_output_sha256 for r in band_results],
+            },
+            raw_output_sha256=_sha256_text(merged_content),
+            endpoint=band_results[0].endpoint,
+            params={**band_results[0].params, "band_split": n_bands},
+            extracted_at=_utc_iso_now(),
         )
 
 
 class QwenMaxClient:
-    """Alibaba DashScope Qwen4-Max client (Tier-2 high-precision specialist, enable_thinking=False)."""
+    """Alibaba DashScope Qwen4-Max client (Tier-2 specialist, enable_thinking=False)."""
 
     URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
     IN_RATE = 1.50
     OUT_RATE = 4.50
 
-    def __init__(self, api_key: str | None = None, model: str = "qwen4-max", timeout: float = 180.0) -> None:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "qwen4-max",
+        timeout: float = 180.0,
+        max_retries: int = 4,
+    ) -> None:
         self.api_key = api_key or os.environ["DASHSCOPE_API_KEY"]
         self.model = model
+        self.max_retries = max_retries
         self._client = httpx.Client(
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             timeout=timeout,
@@ -369,24 +462,13 @@ class QwenMaxClient:
     def __exit__(self, *args: object) -> None:
         self._client.close()
 
-    def extract_image(
+    def _call_b64_jpeg(
         self,
-        image_path: Path,
+        b64_jpeg: str,
         system_prompt: str,
         user_prompt: str,
-        crop_box_px: tuple[int, int, int, int] | None = None,
-        upscale: float = 1.0,
+        max_retries: int | None = None,
     ) -> ExtractionResult:
-        with Image.open(image_path) as im:
-            img = im.convert("RGB")
-            if crop_box_px is not None:
-                left, top, right, bottom = crop_box_px
-                w, h = img.size
-                img = img.crop((max(0, left), max(0, top), min(w, right), min(h, bottom)))
-            if max(img.size) > 2400 and upscale == 1.0:
-                img.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
-            b64, _ = encode_pil_image(img, fmt="JPEG", quality=90, upscale=upscale)
-
         payload = {
             "model": self.model,
             "temperature": 0.0,
@@ -398,15 +480,16 @@ class QwenMaxClient:
                     "role": "user",
                     "content": [
                         {"type": "text", "text": user_prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"},
+                        },
                     ],
                 },
             ],
         }
-        t0 = time.perf_counter()
-        resp = self._client.post(self.URL, json=payload)
-        latency = time.perf_counter() - t0
-        resp.raise_for_status()
+        retries = max_retries if max_retries is not None else self.max_retries
+        resp, latency = _post_with_retry(self._client, self.URL, payload, max_retries=retries)
         data = resp.json()
 
         choice = data["choices"][0]
@@ -428,7 +511,52 @@ class QwenMaxClient:
             latency_s=round(latency, 3),
             cost_usd=round(cost, 6),
             raw_response=data,
+            raw_output_sha256=_sha256_text(content),
+            endpoint=self.URL,
+            params={
+                "enable_thinking": False,
+                "temperature": 0.0,
+                "max_tokens": 12000,
+            },
+            extracted_at=_utc_iso_now(),
         )
+
+    def extract_pil_image(
+        self,
+        image: Image.Image,
+        system_prompt: str,
+        user_prompt: str,
+        upscale: float = 1.0,
+        sharpen: bool = False,
+    ) -> ExtractionResult:
+        """Extract JSON from an in-memory PIL image using Qwen4-Max (`enable_thinking=False`)."""
+        img = image.convert("RGB")
+        if max(img.size) > 2400 and upscale == 1.0:
+            img.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+        b64, _ = encode_pil_image(img, fmt="JPEG", quality=90, upscale=upscale, sharpen=sharpen)
+        return self._call_b64_jpeg(b64, system_prompt=system_prompt, user_prompt=user_prompt)
+
+    def extract_image(
+        self,
+        image_path: Path,
+        system_prompt: str,
+        user_prompt: str,
+        crop_box_px: tuple[int, int, int, int] | None = None,
+        upscale: float = 1.0,
+    ) -> ExtractionResult:
+        """Load `image_path` (with optional crop/upscale) and extract JSON via Qwen4-Max."""
+        with Image.open(image_path) as im:
+            img = im.convert("RGB")
+            if crop_box_px is not None:
+                left, top, right, bottom = crop_box_px
+                w, h = img.size
+                img = img.crop((max(0, left), max(0, top), min(w, right), min(h, bottom)))
+            return self.extract_pil_image(
+                img,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                upscale=upscale,
+            )
 
 
 def _strip_additional_properties(schema: Any) -> Any:
@@ -445,26 +573,154 @@ def _strip_additional_properties(schema: Any) -> Any:
 
 
 class GeminiHydrogenClient:
-    """Gemini 4 Hydrogen live escalation client (Batch 50% off rate used for cost estimation)."""
+    """Gemini 4 Hydrogen live escalation client with configurable thinkingLevel."""
 
+    IN_RATE_LIVE = 1.50
+    CACHED_IN_RATE_LIVE = 0.075
+    OUT_RATE_LIVE = 7.50
     IN_RATE_BATCH = 0.75
+    CACHED_IN_RATE_BATCH = 0.0375
     OUT_RATE_BATCH = 3.75
 
     def __init__(
         self,
         api_key: str | None = None,
         model: str = "gemini-4-hydrogen",
+        thinking_level: str | None = "low",
+        use_batch_pricing: bool = False,
         timeout: float = 180.0,
+        max_retries: int = 4,
     ) -> None:
         self.api_key = api_key or os.environ["GEMINI_API_KEY"]
         self.model = model
-        self._client = httpx.Client(timeout=timeout)
+        self.thinking_level = thinking_level
+        self.use_batch_pricing = use_batch_pricing
+        self.max_retries = max_retries
+        self._client = httpx.Client(
+            headers={"x-goog-api-key": self.api_key},
+            timeout=timeout,
+        )
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args: object) -> None:
         self._client.close()
+
+    def _build_payload(
+        self,
+        b64_webp: str,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        gen_cfg: dict[str, Any] = {"temperature": 0.0}
+        if self.thinking_level:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+        if json_schema is not None:
+            gen_cfg["responseMimeType"] = "application/json"
+            gen_cfg["responseSchema"] = _strip_additional_properties(json_schema)
+
+        return {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": user_prompt},
+                        {"inlineData": {"mimeType": "image/webp", "data": b64_webp}},
+                    ],
+                }
+            ],
+            "generationConfig": gen_cfg,
+        }
+
+    def _call_b64_webp(
+        self,
+        b64_webp: str,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+        max_retries: int | None = None,
+    ) -> ExtractionResult:
+        clean_endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent"
+        )
+        payload = self._build_payload(
+            b64_webp=b64_webp,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=json_schema,
+        )
+
+        retries = max_retries if max_retries is not None else self.max_retries
+        resp, latency = _post_with_retry(self._client, clean_endpoint, payload, max_retries=retries)
+        data = resp.json()
+
+        cand = data["candidates"][0]
+        finish_reason = cand.get("finishReason", "UNKNOWN")
+        parts = cand.get("content", {}).get("parts", [])
+        content = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        usage = data.get("usageMetadata", {})
+        in_tok = int(usage.get("promptTokenCount", 0))
+        cached_tok = int(usage.get("cachedContentTokenCount", 0))
+        out_tok = int(usage.get("candidatesTokenCount", 0))
+        reason_tok = int(usage.get("thoughtsTokenCount", 0))
+        in_rate = self.IN_RATE_BATCH if self.use_batch_pricing else self.IN_RATE_LIVE
+        cached_rate = (
+            self.CACHED_IN_RATE_BATCH if self.use_batch_pricing else self.CACHED_IN_RATE_LIVE
+        )
+        out_rate = self.OUT_RATE_BATCH if self.use_batch_pricing else self.OUT_RATE_LIVE
+        cost = (
+            (max(0, in_tok - cached_tok) / 1e6) * in_rate
+            + (cached_tok / 1e6) * cached_rate
+            + ((out_tok + reason_tok) / 1e6) * out_rate
+        )
+
+        parsed = (
+            extract_json_robust(content) if (json_schema is not None and content.strip()) else None
+        )
+
+        return ExtractionResult(
+            model=self.model,
+            content=content,
+            parsed_json=parsed,
+            finish_reason=finish_reason,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cached_tokens=cached_tok,
+            reasoning_tokens=reason_tok,
+            latency_s=round(latency, 3),
+            cost_usd=round(cost, 6),
+            raw_response=data,
+            raw_output_sha256=_sha256_text(content),
+            endpoint=clean_endpoint,
+            params={
+                "temperature": 0.0,
+                "thinking_level": self.thinking_level,
+                "response_mime_type": "application/json" if json_schema is not None else None,
+            },
+            extracted_at=_utc_iso_now(),
+        )
+
+    def extract_pil_image(
+        self,
+        image: Image.Image,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+        upscale: float = 1.0,
+        sharpen: bool = False,
+    ) -> ExtractionResult:
+        """Extract structured JSON from an in-memory PIL image via Gemini 4 Hydrogen."""
+        b64, _ = encode_pil_image(image, fmt="WEBP", quality=92, upscale=upscale, sharpen=sharpen)
+        return self._call_b64_webp(
+            b64,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=json_schema,
+        )
 
     def extract_image(
         self,
@@ -475,58 +731,40 @@ class GeminiHydrogenClient:
         crop_box_px: tuple[int, int, int, int] | None = None,
         upscale: float = 1.0,
     ) -> ExtractionResult:
+        """Load `image_path` (with optional crop/upscale) and extract JSON via Gemini 4 Hydrogen."""
         b64, _ = encode_image_webp(image_path, crop_box_px=crop_box_px, upscale=upscale)
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+        return self._call_b64_webp(
+            b64,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=json_schema,
         )
-        gen_cfg: dict[str, Any] = {"temperature": 0.0}
-        if json_schema is not None:
-            gen_cfg["responseMimeType"] = "application/json"
-            gen_cfg["responseSchema"] = _strip_additional_properties(json_schema)
 
-        payload: dict[str, Any] = {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"text": user_prompt},
-                        {"inlineData": {"mimeType": "image/webp", "data": b64}},
-                    ],
-                }
-            ],
-            "generationConfig": gen_cfg,
-        }
 
-        t0 = time.perf_counter()
-        resp = self._client.post(url, json=payload)
-        latency = time.perf_counter() - t0
-        resp.raise_for_status()
-        data = resp.json()
+class GeminiHeliumClient(GeminiHydrogenClient):
+    """Gemini Helium (`gemini-helium`) live escalation client with configurable thinkingLevel."""
 
-        cand = data["candidates"][0]
-        finish_reason = cand.get("finishReason", "UNKNOWN")
-        parts = cand.get("content", {}).get("parts", [])
-        content = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        usage = data.get("usageMetadata", {})
-        in_tok = int(usage.get("promptTokenCount", 0))
-        out_tok = int(usage.get("candidatesTokenCount", 0))
-        reason_tok = int(usage.get("thoughtsTokenCount", 0))
-        cost = (in_tok / 1e6) * self.IN_RATE_BATCH + ((out_tok + reason_tok) / 1e6) * self.OUT_RATE_BATCH
+    IN_RATE_LIVE = 1.50
+    CACHED_IN_RATE_LIVE = 0.075
+    OUT_RATE_LIVE = 7.50
+    IN_RATE_BATCH = 0.75
+    CACHED_IN_RATE_BATCH = 0.0375
+    OUT_RATE_BATCH = 3.75
 
-        parsed = extract_json_robust(content) if (json_schema is not None and content.strip()) else None
-
-        return ExtractionResult(
-            model=self.model,
-            content=content,
-            parsed_json=parsed,
-            finish_reason=finish_reason,
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            cached_tokens=int(usage.get("cachedContentTokenCount", 0)),
-            reasoning_tokens=reason_tok,
-            latency_s=round(latency, 3),
-            cost_usd=round(cost, 6),
-            raw_response=data,
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "gemini-helium",
+        thinking_level: str | None = "low",
+        use_batch_pricing: bool = False,
+        timeout: float = 180.0,
+        max_retries: int = 4,
+    ) -> None:
+        super().__init__(
+            api_key=api_key,
+            model=model,
+            thinking_level=thinking_level,
+            use_batch_pricing=use_batch_pricing,
+            timeout=timeout,
+            max_retries=max_retries,
         )

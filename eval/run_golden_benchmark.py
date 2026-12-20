@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
-from PIL import Image, ImageFilter
+from PIL import Image
 
 from openindica_census.llm_clients import GeminiHydrogenClient, MuseEmberClient
 from openindica_census.reconcile import parse_census_number, reconcile_table
@@ -275,7 +275,8 @@ def run_nim_one(cfg: dict[str, Any], doc: dict[str, Any], api_key: str) -> dict[
                 t0 = time.perf_counter()
                 continue
             break
-        assert r is not None
+        if r is None:
+            raise httpx.RequestError("No HTTP response received")
         dt = round(time.perf_counter() - t0, 2)
         if r.status_code != 200:
             return {
@@ -309,7 +310,7 @@ def run_nim_one(cfg: dict[str, Any], doc: dict[str, Any], api_key: str) -> dict[
             "score": score,
             "parsed": parsed,
         }
-    except Exception as e:
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
         return {
             "config": cfg["label"],
             "model": cfg["model"],
@@ -365,7 +366,7 @@ def run_paid_baseline(provider: str, doc: dict[str, Any]) -> dict[str, Any]:
             "score": score,
             "parsed": res.parsed_json,
         }
-    except Exception as e:
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError, OSError) as e:
         return {"config": provider, "doc_id": doc["id"], "ok": False, "error": str(e)[:250]}
 
 
@@ -407,7 +408,7 @@ def main() -> None:
             p = sc.get("passed", "-")
             t = sc.get("total", "-")
             print(
-                f"  {res['config']:34s} | {res['doc_id']:20s} | ok={str(res.get('ok')):5s} | "
+                f"  {res['config']:34s} | {res['doc_id']:20s} | ok={res.get('ok')!s:5s} | "
                 f"{res.get('latency_s', 0):5.1f}s | {p}/{t} | err={res.get('error', '')[:40]}",
                 flush=True,
             )

@@ -23,12 +23,17 @@ Every scanned page must be classified into one of these classes before table ext
 3. **Hierarchical row grouping via curly braces `{` or bold/indented parent rows** (`1872 n0321` Taluka braces; `1951 n0120` bold State rows summing indented Natural Divisions).
 4. **Victorian raised mid-dot decimals** (`4·88`, `14·96` in `1872 n0497`) — must normalize `·` → `.` in the numeric parser while preserving verbatim in the Diplomatic layer.
 5. **Ditto marks (`,,`, `"`, `do.`)** (`1891 n0153`: `,, Múrmi` inheriting `Nipáli`). Must stay verbatim in Diplomatic CSV and expand in Tidy CSV.
-6. **Nil/zero leaders (`......`, `..`, `—`, `-`)** — must map to `null` / `0` cleanly in math checks without tripping numeric parsing.
-7. **Ink blots & bi-tonal DLI thresholding** (`1872 n0497` Akalkote Total Females col 7) — must be marked `[illegible]` or flagged by arithmetic reconciliation, never silently guessed.
+6. **Nil/zero leaders (`......`, `..`, `—`, `-`)** — normalized to `0.0` / `is_nil=True` in reconciliation and `.a` in Stata `.dta` while preserved verbatim in Diplomatic CSV.
+7. **Ink blots, tight spine edges & trimmed margins** (`1872 n0344` col 29, `n0350` col 29, `n0497`) — retried on native `_w3000` crops; unrecoverable physical losses remain `[illegible]` (`.b` in Stata), never guessed.
+8. **Sterling Colonial Currency (`Rs. a. p.`)** (`1872 n0318`, `n0320`, `n0324` municipal receipts/expenditure: `12,487 12 6`) — converted to exact Rupee rationals (`1 Rupee = 16 Annas = 192 Pies`) before vertical summation.
+9. **Straddled / Unsexed Pairs & Sex-Stratified Totals** (`1872 n0329`, `n0330`, `n0333`, `n0137`) — encoded cleanly with `[unsexed]`/`[spanned]` tags (`is_straddled=True`, `.c` in Stata) and audited via spanned sums (`_detect_straddled_spans_for_group`), `[Males, Females, Total]` 3-row blocks, `Approximate Sexual` splits, and `Total Males / Total Females / Grand Total` blocks.
+10. **Multi-Block Section Resets & Truncated Broadsheets** (`1872 n0325..n0334` repeated `row_type="total"`, `n0010` folded columns `3..15`) — subtotal accumulators reset per `total` block; facing-spread pairing structurally validates `recto_right` even when VLMs mis-tag `verso_left`.
 
 ## 3. Built-in Mathematical Ground Truths
 
-- **Horizontal sex identity:** `Males + Females == Total` (`1872 n0321`)
+- **Horizontal sex & currency identity:** `Males + Females == Total` and `Rs. a. p.` sums (`1872 n0318`, `n0321`, `n0341`)
 - **Horizontal economic-status identity:** `Total Males == Self-supporting Males + Earning dependants Males` (`1951 n0120`)
-- **Horizontal percentage identity:** `sum(age_bracket_percentages) == 100.00 ± 0.10` (`1872 n0497`)
-- **Vertical group & grand total sums:** `sum(child_rows) == Total_row` (`1872 n0321`, `1891 n0153`, `1951 n0120`)
+- **Horizontal percentage identity:** `sum(age_bracket_percentages) == 100.00 ± 0.10` (`1872 n0347–n0350`, skipped if subset groups incomplete)
+- **Horizontal cross-religion & literacy identity:** `Hindoos + Mahomedans + Buddhists + Christians + Others == Total All Religions` (`1872 II.A`, `III.A`, guarded against partial subsets)
+- **Vertical block, sex-stratified, and grand total sums:** `sum(child_rows) == subtotal / total / grand_total`
+- **Cross-table algebraic & pagination checks:** `II.A (counts) <-> II.B (%)` (`diff <= 0.05 pp`), `III.A (literacy counts) <-> III.B (%)`, and `check_printed_page_continuity` (`printed_col_num` + `printed_page_number` continuity)

@@ -1,0 +1,4 @@
+Extract this scanned Historical Census of India page into the strict JSON schema.
+- Set `page_class` strictly to one of: `statistical_table_single`, `statistical_table_spread_verso`, `statistical_table_spread_recto`, `prose_with_inset_table`, `prose_only`, `blank_or_library_slip`, `front_matter_toc_or_map`, and set `is_facing_spread_half` (`none`, `verso_left`, or `recto_right`).
+- For `prose_only`, `prose_with_inset_table`, or `front_matter_toc_or_map`, transcribe full verbatim text, section dividers, and margin notes into `prose_text` (plus inset `columns` and `rows` if present). For pure statistical tables and `blank_or_library_slip`, set `prose_text` to `""`.
+- Include EVERY data, subtotal, total, and grand_total row verbatim, preserving `Rs. a. p.` spaces, `·` raised mid-dots, `,,` dittos, `[illegible]`, and `"<val> [unsexed]"` / `"[spanned]"` across straddled unsexed pairs.

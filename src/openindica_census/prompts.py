@@ -1,0 +1,653 @@
+"""Versioned prompt loading, SHA-256 provenance, and strict extraction validation/coercion."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROMPTS_DIR = REPO_ROOT / "prompts"
+DEFAULT_SCHEMA_PATH = REPO_ROOT / "schemas" / "census_table_v1.json"
+
+VALID_PAGE_CLASSES: tuple[str, ...] = (
+    "statistical_table_single",
+    "statistical_table_spread_verso",
+    "statistical_table_spread_recto",
+    "prose_with_inset_table",
+    "prose_only",
+    "blank_or_library_slip",
+    "front_matter_toc_or_map",
+)
+VALID_SPREAD_HALVES: tuple[str, ...] = ("none", "verso_left", "recto_right")
+VALID_ROW_TYPES: tuple[str, ...] = (
+    "data",
+    "subtotal",
+    "total",
+    "grand_total",
+    "section_header",
+)
+
+_UNSEXED_PREFIX_RE = re.compile(r"^\s*\[unsexed(?:\s*:\s*|\s+)(.+?)\s*\]\s*$", re.IGNORECASE)
+_UNSEXED_BEFORE_VAL_RE = re.compile(r"^\s*\[unsexed\]\s*(.+?)\s*$", re.IGNORECASE)
+_UNSEXED_SUFFIX_RE = re.compile(r"^\s*(.+?)\s*\[unsexed\]\s*$", re.IGNORECASE)
+_SPANNED_TAG_RE = re.compile(r"^\s*\[(?:straddled|spanned(?:\s*:[^\]]*)?)\]\s*$", re.IGNORECASE)
+_HFILL_RE = re.compile(r"\\hfill\b")
+
+
+def sha256_text(text: str) -> str:
+    """Return the hex SHA-256 digest of a UTF-8 string."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _canonical_prompt_id(name: str) -> str:
+    return name.removesuffix(".txt")
+
+
+def load_prompt(name: str, **format_kwargs: Any) -> str:
+    """Load a versioned prompt template from prompts/<name>.txt and optionally substitute keys."""
+    prompt_id = _canonical_prompt_id(name)
+    path = PROMPTS_DIR / f"{prompt_id}.txt"
+    if not path.is_file():
+        raise FileNotFoundError(f"Prompt template not found: {path}")
+    text = path.read_text(encoding="utf-8").strip()
+    if format_kwargs:
+        # Substitute {key} tokens without disturbing literal JSON braces in examples.
+        for key, value in format_kwargs.items():
+            text = text.replace(f"{{{key}}}", str(value))
+    return text
+
+
+def render_prompt(name: str, **format_kwargs: Any) -> str:
+    """Render a prompt template and verify required placeholders were supplied."""
+    rendered = load_prompt(name, **format_kwargs)
+    for required_placeholder in ("{expected_rows}", "{verso_skeleton}"):
+        if required_placeholder in rendered:
+            raise ValueError(f"Missing placeholder {required_placeholder} when rendering {name}")
+    return rendered
+
+
+def prompt_sha256(name: str) -> str:
+    """Return SHA-256 hex digest of the exact prompt template text."""
+    return sha256_text(load_prompt(name))
+
+
+@lru_cache(maxsize=4)
+def load_schema(schema_path: Path | None = None) -> dict[str, Any]:
+    """Load a JSON schema from disk (defaults to schemas/census_table_v1.json)."""
+    path = schema_path or DEFAULT_SCHEMA_PATH
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def schema_sha256(schema_path: Path | None = None) -> str:
+    """Return SHA-256 hex digest of the canonical schema file."""
+    path = schema_path or DEFAULT_SCHEMA_PATH
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def get_git_commit() -> str | None:
+    """Return the current git commit SHA if inside a git worktree, cached once per process."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            return sha or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def prompt_provenance(
+    name: str,
+    schema_path: Path | None = None,
+    rendered_text: str | None = None,
+) -> dict[str, Any]:
+    """Return Layer 3 reproducibility metadata for a prompt + schema + git revision."""
+    prompt_id = _canonical_prompt_id(name)
+    p_hash = (
+        sha256_text(rendered_text) if rendered_text is not None else prompt_sha256(prompt_id)
+    )
+    return {
+        "prompt_id": prompt_id,
+        "prompt_sha256": p_hash,
+        "schema_sha256": schema_sha256(schema_path),
+        "git_commit": get_git_commit(),
+    }
+
+
+def _strip_hfill(value: str, field: str, log: list[dict[str, Any]]) -> str:
+    cleaned, count = _HFILL_RE.subn("", value)
+    if count:
+        log.append({"rule": "strip_latex_hfill", "field": field, "occurrences": count})
+        return cleaned.strip()
+    return value
+
+
+def _coerce_int(val: Any, fallback: int, field: str, log: list[dict[str, Any]]) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        coerced = int(val)
+        log.append({"rule": "coerce_int", "field": field, "from": val, "to": coerced})
+        return coerced
+    if isinstance(val, str):
+        stripped = val.strip()
+        try:
+            coerced = int(stripped)
+            log.append({"rule": "coerce_int", "field": field, "from": val, "to": coerced})
+            return coerced
+        except ValueError:
+            pass
+    log.append({"rule": "coerce_int_fallback", "field": field, "from": val, "to": fallback})
+    return fallback
+
+
+def _coerce_str(
+    val: Any,
+    field: str,
+    log: list[dict[str, Any]],
+    *,
+    missing: bool = False,
+) -> str:
+    if missing:
+        log.append({"rule": "fill_missing_field", "field": field, "to": ""})
+        return ""
+    if val is None:
+        log.append({"rule": "coerce_null_to_str", "field": field, "from": None, "to": ""})
+        return ""
+    if isinstance(val, str):
+        return _strip_hfill(val, field, log)
+    coerced = _strip_hfill(str(val), field, log)
+    log.append({"rule": "coerce_to_str", "field": field, "from": val, "to": coerced})
+    return coerced
+
+
+def _coerce_str_list(val: Any, field: str, log: list[dict[str, Any]]) -> list[str]:
+    if val is None:
+        log.append({"rule": "coerce_list_field", "field": field, "from": None, "to": []})
+        return []
+    if isinstance(val, str):
+        cleaned = _strip_hfill(val, field, log)
+        out = [cleaned] if cleaned else []
+        log.append({"rule": "coerce_str_to_list", "field": field, "from": val, "to": out})
+        return out
+    if not isinstance(val, list):
+        cleaned = _strip_hfill(str(val), field, log)
+        out = [cleaned] if cleaned else []
+        log.append(
+            {"rule": "coerce_to_list", "field": field, "from": type(val).__name__, "to": out}
+        )
+        return out
+    out_list: list[str] = []
+    for idx, item in enumerate(val):
+        if item is None:
+            log.append(
+                {
+                    "rule": "coerce_list_item_str",
+                    "field": f"{field}[{idx}]",
+                    "from": None,
+                    "to": "",
+                }
+            )
+            out_list.append("")
+        elif isinstance(item, str):
+            out_list.append(_strip_hfill(item, f"{field}[{idx}]", log))
+        else:
+            coerced = _strip_hfill(str(item), f"{field}[{idx}]", log)
+            log.append(
+                {
+                    "rule": "coerce_list_item_str",
+                    "field": f"{field}[{idx}]",
+                    "from": item,
+                    "to": coerced,
+                }
+            )
+            out_list.append(coerced)
+    return out_list
+
+
+def _normalize_cell_straddle(cell: str, field: str, log: list[dict[str, Any]]) -> str:
+    for pattern in (_UNSEXED_PREFIX_RE, _UNSEXED_BEFORE_VAL_RE, _UNSEXED_SUFFIX_RE):
+        match = pattern.match(cell)
+        if match:
+            norm = f"{match.group(1).strip()} [unsexed]"
+            if norm != cell:
+                log.append(
+                    {
+                        "rule": "normalize_straddled_unsexed",
+                        "field": field,
+                        "from": cell,
+                        "to": norm,
+                    }
+                )
+            return norm
+    if _SPANNED_TAG_RE.match(cell) and cell != "[spanned]":
+        log.append(
+            {"rule": "normalize_spanned_tag", "field": field, "from": cell, "to": "[spanned]"}
+        )
+        return "[spanned]"
+    return cell
+
+
+def _coerce_spread_half(
+    raw_val: Any,
+    raw_page_class: Any,
+    log: list[dict[str, Any]],
+    valid_spread_halves: tuple[str, ...],
+) -> str:
+    if isinstance(raw_val, str):
+        low = raw_val.strip().lower()
+        alias_map = {
+            "none": "none",
+            "": "none",
+            "false": "none",
+            "single": "none",
+            "verso_left": "verso_left",
+            "verso": "verso_left",
+            "left": "verso_left",
+            "recto_right": "recto_right",
+            "recto": "recto_right",
+            "right": "recto_right",
+        }
+        mapped = alias_map.get(low)
+        if mapped in valid_spread_halves:
+            if mapped != raw_val:
+                log.append({"rule": "coerce_is_facing_spread_half", "from": raw_val, "to": mapped})
+            return mapped
+
+    inferred = "none"
+    pc_low = str(raw_page_class or "").strip().lower()
+    if "verso" in pc_low:
+        inferred = "verso_left"
+    elif "recto" in pc_low:
+        inferred = "recto_right"
+    log.append({"rule": "coerce_is_facing_spread_half", "from": raw_val, "to": inferred})
+    return inferred
+
+
+def _coerce_page_class(
+    raw_val: Any,
+    spread_half: str,
+    prose_text: str,
+    columns: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    footnotes: list[str],
+    log: list[dict[str, Any]],
+    valid_page_classes: tuple[str, ...],
+) -> str:
+    if isinstance(raw_val, str) and raw_val in valid_page_classes:
+        return raw_val
+
+    low = str(raw_val or "").strip().lower()
+    has_table = bool(columns or rows)
+    has_prose = bool(prose_text.strip())
+
+    if low in ("statistical_table_verso", "spread_verso", "verso", "verso_left"):
+        coerced = "statistical_table_spread_verso"
+    elif low in ("statistical_table_recto", "spread_recto", "recto", "recto_right"):
+        coerced = "statistical_table_spread_recto"
+    elif low in ("table", "statistical_table", "census_table", "statistical"):
+        if spread_half == "verso_left":
+            coerced = "statistical_table_spread_verso"
+        elif spread_half == "recto_right":
+            coerced = "statistical_table_spread_recto"
+        elif has_prose and has_table:
+            coerced = "prose_with_inset_table"
+        else:
+            coerced = "statistical_table_single"
+    elif low in ("inset_table", "prose_table", "prose_and_table"):
+        coerced = "prose_with_inset_table"
+    elif low in ("prose", "text", "narrative"):
+        coerced = "prose_only"
+    elif low in ("blank", "library_slip", "barcode_slip", "blank_page"):
+        coerced = "blank_or_library_slip"
+    elif low in ("front_matter", "toc", "map", "title_page", "section_divider"):
+        coerced = "front_matter_toc_or_map"
+    elif spread_half == "verso_left":
+        coerced = "statistical_table_spread_verso"
+    elif spread_half == "recto_right":
+        coerced = "statistical_table_spread_recto"
+    elif has_table:
+        coerced = "prose_with_inset_table" if has_prose else "statistical_table_single"
+    elif has_prose or footnotes:
+        coerced = "prose_only"
+    else:
+        coerced = "blank_or_library_slip"
+
+    if coerced not in valid_page_classes:
+        coerced = valid_page_classes[0]
+    log.append({"rule": "coerce_page_class", "from": raw_val, "to": coerced})
+    return coerced
+
+
+def _coerce_row_type(
+    raw_val: Any,
+    row_label: str,
+    log: list[dict[str, Any]],
+    valid_row_types: tuple[str, ...],
+    field: str,
+) -> str:
+    if isinstance(raw_val, str) and raw_val in valid_row_types:
+        return raw_val
+    low = str(raw_val or "").strip().lower().replace("-", "_").replace(" ", "_")
+    alias_map = {
+        "data": "data",
+        "subtotal": "subtotal",
+        "sub_total": "subtotal",
+        "total": "total",
+        "grand_total": "grand_total",
+        "grandtotal": "grand_total",
+        "section_header": "section_header",
+        "section": "section_header",
+        "header": "section_header",
+        "divider": "section_header",
+    }
+    if low in alias_map and alias_map[low] in valid_row_types:
+        coerced = alias_map[low]
+    else:
+        lbl_low = row_label.lower()
+        if "grand total" in lbl_low:
+            coerced = "grand_total"
+        elif "total" in lbl_low:
+            coerced = "total"
+        else:
+            coerced = "data"
+    log.append({"rule": "coerce_row_type", "field": field, "from": raw_val, "to": coerced})
+    return coerced
+
+
+def validate_and_coerce_extraction(
+    raw: dict[str, Any] | None,
+    schema: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Validate and deterministically coerce a raw VLM extraction against census_table_v1.
+
+    Never mutates `raw` in place. Returns `(coerced_table, post_processing_log)` where every
+    deterministic coercion or fallback applied is explicitly recorded in `post_processing_log`.
+    """
+    log: list[dict[str, Any]] = []
+
+    if schema is None:
+        try:
+            schema = load_schema()
+        except OSError:
+            schema = {}
+
+    props = schema.get("properties") or {}
+    valid_page_classes = tuple(props.get("page_class", {}).get("enum") or VALID_PAGE_CLASSES)
+    valid_spread_halves = tuple(
+        props.get("is_facing_spread_half", {}).get("enum") or VALID_SPREAD_HALVES
+    )
+    valid_row_types = tuple(
+        props.get("rows", {})
+        .get("items", {})
+        .get("properties", {})
+        .get("row_type", {})
+        .get("enum")
+        or VALID_ROW_TYPES
+    )
+    strict_top = bool(schema.get("additionalProperties") is False or not schema)
+
+    if not isinstance(raw, dict):
+        log.append(
+            {
+                "rule": "null_extraction_fallback",
+                "field": "root",
+                "from": None if raw is None else type(raw).__name__,
+                "to": "empty_prose_only",
+            }
+        )
+        return (
+            {
+                "page_class": "prose_only",
+                "printed_page_number": "",
+                "table_title": "",
+                "is_facing_spread_half": "none",
+                "prose_text": "",
+                "columns": [],
+                "rows": [],
+                "footnotes": [],
+            },
+            log,
+        )
+
+    if strict_top:
+        allowed_top = {
+            "page_class",
+            "printed_page_number",
+            "table_title",
+            "is_facing_spread_half",
+            "prose_text",
+            "columns",
+            "rows",
+            "footnotes",
+        }
+        for k in list(raw.keys()):
+            if k not in allowed_top:
+                log.append({"rule": "strip_unexpected_top_key", "key": k})
+
+    printed_page_number = _coerce_str(
+        raw.get("printed_page_number"),
+        "printed_page_number",
+        log,
+        missing="printed_page_number" not in raw,
+    )
+    table_title = _coerce_str(
+        raw.get("table_title"),
+        "table_title",
+        log,
+        missing="table_title" not in raw,
+    )
+    prose_text = _coerce_str(
+        raw.get("prose_text"),
+        "prose_text",
+        log,
+        missing="prose_text" not in raw,
+    )
+
+    # Normalize columns
+    raw_cols = raw.get("columns")
+    coerced_cols: list[dict[str, Any]] = []
+    if not isinstance(raw_cols, list):
+        log.append(
+            {
+                "rule": "coerce_columns_list",
+                "field": "columns",
+                "from": None if raw_cols is None else type(raw_cols).__name__,
+                "to": [],
+            }
+        )
+    else:
+        for idx, col in enumerate(raw_cols):
+            if not isinstance(col, dict):
+                log.append({"rule": "drop_invalid_column", "col_index": idx, "value": repr(col)})
+                continue
+            for ck in col:
+                if ck not in ("col_index", "printed_col_num", "header_path"):
+                    log.append({"rule": "strip_unexpected_col_key", "col_index": idx, "key": ck})
+            col_idx = _coerce_int(col.get("col_index"), idx, f"columns[{idx}].col_index", log)
+            p_num = _coerce_str(
+                col.get("printed_col_num"),
+                f"columns[{idx}].printed_col_num",
+                log,
+                missing="printed_col_num" not in col,
+            )
+            h_path = _coerce_str_list(col.get("header_path"), f"columns[{idx}].header_path", log)
+            coerced_cols.append(
+                {
+                    "col_index": col_idx,
+                    "printed_col_num": p_num,
+                    "header_path": h_path,
+                }
+            )
+
+    # Normalize rows
+    raw_rows = raw.get("rows")
+    coerced_rows: list[dict[str, Any]] = []
+    if not isinstance(raw_rows, list):
+        log.append(
+            {
+                "rule": "coerce_rows_list",
+                "field": "rows",
+                "from": None if raw_rows is None else type(raw_rows).__name__,
+                "to": [],
+            }
+        )
+    else:
+        for idx, row in enumerate(raw_rows):
+            if not isinstance(row, dict):
+                log.append({"rule": "drop_invalid_row", "row_index": idx, "value": repr(row)})
+                continue
+            for rk in row:
+                if rk not in ("row_index", "row_type", "group_path", "row_label", "cells"):
+                    log.append({"rule": "strip_unexpected_row_key", "row_index": idx, "key": rk})
+            row_idx = _coerce_int(row.get("row_index"), idx, f"rows[{idx}].row_index", log)
+            row_label = _coerce_str(
+                row.get("row_label"),
+                f"rows[{idx}].row_label",
+                log,
+                missing="row_label" not in row,
+            )
+            row_type = _coerce_row_type(
+                row.get("row_type"),
+                row_label,
+                log,
+                valid_row_types,
+                f"rows[{idx}].row_type",
+            )
+            group_path = _coerce_str_list(row.get("group_path"), f"rows[{idx}].group_path", log)
+
+            raw_cells = row.get("cells")
+            if raw_cells is None:
+                if row_type != "section_header":
+                    log.append(
+                        {"rule": "fill_missing_cells", "field": f"rows[{idx}].cells", "to": []}
+                    )
+                coerced_cells: list[str] = []
+            elif isinstance(raw_cells, list):
+                coerced_cells = []
+                for c_idx, cell_val in enumerate(raw_cells):
+                    c_field = f"rows[{idx}].cells[{c_idx}]"
+                    if cell_val is None:
+                        log.append(
+                            {
+                                "rule": "coerce_cell_to_str",
+                                "field": c_field,
+                                "from": None,
+                                "to": "",
+                            }
+                        )
+                        cell_str = ""
+                    elif isinstance(cell_val, str):
+                        cell_str = _strip_hfill(cell_val, c_field, log)
+                    else:
+                        cell_str = _strip_hfill(str(cell_val), c_field, log)
+                        log.append(
+                            {
+                                "rule": "coerce_cell_to_str",
+                                "field": c_field,
+                                "from": cell_val,
+                                "to": cell_str,
+                            }
+                        )
+                    cell_str = _normalize_cell_straddle(cell_str, c_field, log)
+                    coerced_cells.append(cell_str)
+            else:
+                cell_str = _normalize_cell_straddle(
+                    _coerce_str(raw_cells, f"rows[{idx}].cells[0]", log),
+                    f"rows[{idx}].cells[0]",
+                    log,
+                )
+                coerced_cells = [cell_str]
+                log.append(
+                    {
+                        "rule": "coerce_cells_to_list",
+                        "field": f"rows[{idx}].cells",
+                        "from": type(raw_cells).__name__,
+                    }
+                )
+
+            # Standardize blank partner column immediately following a `<val> [unsexed]` cell
+            for c_idx in range(len(coerced_cells) - 1):
+                if coerced_cells[c_idx].endswith("[unsexed]") and coerced_cells[c_idx + 1] == "":
+                    coerced_cells[c_idx + 1] = "[spanned]"
+                    log.append(
+                        {
+                            "rule": "fill_spanned_partner_cell",
+                            "field": f"rows[{idx}].cells[{c_idx + 1}]",
+                            "from": "",
+                            "to": "[spanned]",
+                        }
+                    )
+
+            coerced_rows.append(
+                {
+                    "row_index": row_idx,
+                    "row_type": row_type,
+                    "group_path": group_path,
+                    "row_label": row_label,
+                    "cells": coerced_cells,
+                }
+            )
+
+    footnotes = _coerce_str_list(raw.get("footnotes"), "footnotes", log)
+
+    spread_half = _coerce_spread_half(
+        raw.get("is_facing_spread_half"),
+        raw.get("page_class"),
+        log,
+        valid_spread_halves,
+    )
+    page_class = _coerce_page_class(
+        raw.get("page_class"),
+        spread_half,
+        prose_text,
+        coerced_cols,
+        coerced_rows,
+        footnotes,
+        log,
+        valid_page_classes,
+    )
+
+    if page_class == "statistical_table_spread_verso" and spread_half == "none":
+        log.append(
+            {
+                "rule": "sync_spread_half_to_page_class",
+                "from": spread_half,
+                "to": "verso_left",
+            }
+        )
+        spread_half = "verso_left"
+    elif page_class == "statistical_table_spread_recto" and spread_half == "none":
+        log.append(
+            {
+                "rule": "sync_spread_half_to_page_class",
+                "from": spread_half,
+                "to": "recto_right",
+            }
+        )
+        spread_half = "recto_right"
+
+    coerced: dict[str, Any] = {
+        "page_class": page_class,
+        "printed_page_number": printed_page_number,
+        "table_title": table_title,
+        "is_facing_spread_half": spread_half,
+        "prose_text": prose_text,
+        "columns": coerced_cols,
+        "rows": coerced_rows,
+        "footnotes": footnotes,
+    }
+    return coerced, log

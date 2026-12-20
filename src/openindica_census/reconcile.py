@@ -2,13 +2,68 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any
 
-NIL_RE = re.compile(r"^(?:[.\-—–_]+|nil|blank)$", re.IGNORECASE)
+NIL_RE = re.compile(r"^(?:[.\-—–_…]+|nil|blank)$", re.IGNORECASE)
 FOOTNOTE_SUFFIX_RE = re.compile(r"([*†‡§‖¶]+)$")
 DITTO_PREFIX_RE = re.compile(r'^(?:,,|"|“|”|do\.?)\s+(.+)$', re.IGNORECASE)
+
+CURRENCY_HEADER_RE = re.compile(
+    r"\b(?:rs\.?|rupees?|income|expenditure|taxation|revenue|cost|ann(?:a|as)?\.?|pies?)\b"
+    r"|rs\.?\s*a\.?\s*p\.?",
+    re.IGNORECASE,
+)
+NON_ADDITIVE_HEADER_RE = re.compile(
+    r"%|\b(?:percent(?:age|s)?|per\s+cent|rate|rates|ratio|ratios|average|averages|mean|"
+    r"density|proportion|proportions|per\s+head|per\s+sq(?:uare)?|"
+    r"per\s+(?:100|1,?000|mille))\b",
+    re.IGNORECASE,
+)
+
+RS_A_P_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})\s+(\d{1,2})$", re.IGNORECASE)
+RS_A_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})$", re.IGNORECASE)
+UNSEXED_COLON_RE = re.compile(r"^\[unsexed\s*:\s*(.+?)\]$", re.IGNORECASE)
+UNSEXED_TAG_RE = re.compile(r"\[unsexed\]", re.IGNORECASE)
+SPANNED_TAG_RE = re.compile(r"^\[(?:spanned|straddled)(?:\s*:[^\]]*)?\]$", re.IGNORECASE)
+
+_MALE_WORD_RE = re.compile(r"\bmales?\b", re.IGNORECASE)
+_FEMALE_WORD_RE = re.compile(r"\bfemales?\b", re.IGNORECASE)
+_TOTAL_WORD_RE = re.compile(r"\btotals?\b", re.IGNORECASE)
+_LEADING_NUM_RE = re.compile(r"^\d+\.?\s*")
+_TRAILING_PUNCT_RE = re.compile(r"[\s.…\-—–_:]+$")
+_AGE_RANGE_RE = re.compile(
+    r"(?:above|exceeding)\s+(\d+)\s+.*?(?:not\s+exceeding|up\s+to|and|to)\s+(\d+)",
+    re.IGNORECASE,
+)
+_AGE_UPPER_RE = re.compile(r"(?:not\s+exceeding|up\s+to|under)\s+(\d+)", re.IGNORECASE)
+_AGE_LOWER_RE = re.compile(r"(?:above|exceeding|over)\s+(\d+)", re.IGNORECASE)
+_INT_STR_RE = re.compile(r"^(?:p\.?\s*)?(\d+)\.?$", re.IGNORECASE)
+
+_TOTAL_TOP_GROUPS = frozenset(
+    {
+        "total",
+        "grand total",
+        "all religions",
+        "population of all religions",
+        "total population",
+        "all classes",
+        "all castes",
+        "total of all religions",
+        "all communities",
+    }
+)
+
+_TIGHT_VERTICAL_RULES = frozenset(
+    {
+        "vertical_entity_mf_total",
+        "vertical_approx_sexual_split",
+        "vertical_sex_stratified_total",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -18,6 +73,9 @@ class ParsedCell:
     is_nil: bool = False
     is_illegible: bool = False
     footnote_marker: str | None = None
+    currency_unit: str | None = None
+    is_straddled: bool = False
+    is_spanned_placeholder: bool = False
 
 
 @dataclass
@@ -31,6 +89,7 @@ class CheckResult:
     printed: float | None = None
     diff: float | None = None
     details: str = ""
+    row_indices: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -40,6 +99,7 @@ class ReconciliationReport:
     width_mismatches: list[int]
     illegible_cells: list[tuple[int, int, str]]
     checks: list[CheckResult]
+    printed_col_continuity: dict[str, Any] = field(default_factory=dict)
 
     @property
     def passed(self) -> int:
@@ -50,14 +110,54 @@ class ReconciliationReport:
         return sum(1 for c in self.checks if c.status == "fail")
 
     @property
-    def pass_rate(self) -> float:
+    def pass_rate(self) -> float | None:
         denom = self.passed + self.failed
-        return 1.0 if denom == 0 else self.passed / denom
+        return None if denom == 0 else self.passed / denom
+
+    @property
+    def status(self) -> str:
+        denom = self.passed + self.failed
+        if denom == 0:
+            return "unchecked"
+        return "pass" if self.failed == 0 else "fail"
+
+    @property
+    def checked_coords(self) -> set[tuple[int, int]]:
+        coords: set[tuple[int, int]] = set()
+        for c in self.checks:
+            if c.status not in ("pass", "fail"):
+                continue
+            rows_involved: set[int] = set(c.row_indices) if c.row_indices else set()
+            if c.row_index is not None:
+                rows_involved.add(c.row_index)
+            for ri in rows_involved:
+                for ci in c.col_indices:
+                    coords.add((ri, ci))
+        return coords
+
+    @property
+    def failed_coords(self) -> set[tuple[int, int]]:
+        coords: set[tuple[int, int]] = set()
+        for c in self.checks:
+            if c.status != "fail":
+                continue
+            if not c.rule.startswith("vertical_") or c.rule in _TIGHT_VERTICAL_RULES:
+                rows_involved: set[int] = set(c.row_indices) if c.row_indices else set()
+                if c.row_index is not None:
+                    rows_involved.add(c.row_index)
+            else:
+                rows_involved = {c.row_index} if c.row_index is not None else set()
+            for ri in rows_involved:
+                for ci in c.col_indices:
+                    coords.add((ri, ci))
+        return coords
 
     def to_dict(self) -> dict[str, Any]:
+        pr = self.pass_rate
         return {
             "n_columns": self.n_columns,
             "n_rows": self.n_rows,
+            "status": self.status,
             "width_mismatches": self.width_mismatches,
             "illegible_count": len(self.illegible_cells),
             "illegible_cells": [
@@ -65,7 +165,13 @@ class ReconciliationReport:
             ],
             "checks_passed": self.passed,
             "checks_failed": self.failed,
-            "pass_rate": round(self.pass_rate, 4),
+            "checks_skipped_illegible": sum(
+                1 for c in self.checks if c.status == "skipped_illegible"
+            ),
+            "pass_rate": None if pr is None else round(pr, 4),
+            "checked_cells_count": len(self.checked_coords),
+            "failed_cells_count": len(self.failed_coords),
+            "printed_col_continuity": self.printed_col_continuity,
             "failures": [
                 {
                     "rule": c.rule,
@@ -83,26 +189,121 @@ class ReconciliationReport:
         }
 
 
-def parse_census_number(raw: str) -> ParsedCell:
-    """Parse a historical Census cell preserving footnote marks, nil leaders, and [illegible]."""
-    s = raw.strip()
+def _strip_footnote(text: str) -> tuple[str, str | None]:
+    m_fn = FOOTNOTE_SUFFIX_RE.search(text)
+    if not m_fn:
+        return text, None
+    return text[: m_fn.start()].strip(), m_fn.group(1)
+
+
+def is_currency_column(col: dict[str, Any]) -> bool:
+    """Return True if column headers or unit metadata indicate Rs. a. p. currency values."""
+    hdr = " > ".join(str(h) for h in (col.get("header_path") or []))
+    unit = str(col.get("unit") or "")
+    combined = f"{hdr} {unit}".strip()
+    return bool(CURRENCY_HEADER_RE.search(combined))
+
+
+def is_non_additive_column(col: dict[str, Any]) -> bool:
+    """Return True if column headers represent rates, percentages, ratios, or averages."""
+    hdr = " > ".join(str(h) for h in (col.get("header_path") or []))
+    return bool(NON_ADDITIVE_HEADER_RE.search(hdr))
+
+
+def parse_census_number(raw: str, is_currency: bool | None = None) -> ParsedCell:
+    """Parse a historical Census cell handling Rs.a.p., straddled tags, nil leaders, and [illegible]."""
+    s = str(raw).strip()
     if not s:
         return ParsedCell(raw=raw, value=0.0, is_nil=True)
     if "[illegible]" in s.lower():
         return ParsedCell(raw=raw, value=None, is_illegible=True)
-    if NIL_RE.match(s):
-        return ParsedCell(raw=raw, value=0.0, is_nil=True)
 
-    fn_marker = None
-    m_fn = FOOTNOTE_SUFFIX_RE.search(s)
-    if m_fn:
-        fn_marker = m_fn.group(1)
-        s = s[: m_fn.start()].strip()
+    s_no_fn, fn_marker = _strip_footnote(s)
 
-    # Normalize Victorian raised mid-dot decimal (4·88 -> 4.88), Unicode minus, and thousands commas
-    norm = s.replace("·", ".").replace("−", "-").replace(",", "").replace(" ", "")
+    if SPANNED_TAG_RE.match(s_no_fn):
+        return ParsedCell(
+            raw=raw,
+            value=None,
+            footnote_marker=fn_marker,
+            is_straddled=True,
+            is_spanned_placeholder=True,
+        )
+
+    m_unsexed_colon = UNSEXED_COLON_RE.match(s_no_fn)
+    if m_unsexed_colon or UNSEXED_TAG_RE.search(s_no_fn):
+        inner = (
+            m_unsexed_colon.group(1).strip()
+            if m_unsexed_colon
+            else UNSEXED_TAG_RE.sub("", s_no_fn).strip()
+        )
+        if not inner:
+            return ParsedCell(
+                raw=raw,
+                value=None,
+                footnote_marker=fn_marker,
+                is_straddled=True,
+            )
+        parsed_inner = parse_census_number(inner, is_currency=is_currency)
+        combined_fn = (
+            f"{parsed_inner.footnote_marker or ''}{fn_marker or ''}" or None
+        )
+        return ParsedCell(
+            raw=raw,
+            value=parsed_inner.value,
+            is_nil=parsed_inner.is_nil,
+            is_illegible=parsed_inner.is_illegible,
+            footnote_marker=combined_fn,
+            currency_unit=parsed_inner.currency_unit,
+            is_straddled=True,
+            is_spanned_placeholder=parsed_inner.is_spanned_placeholder,
+        )
+
+    if not s_no_fn or NIL_RE.match(s_no_fn):
+        return ParsedCell(raw=raw, value=0.0, is_nil=True, footnote_marker=fn_marker)
+
+    s_clean = s_no_fn.replace("·", ".").replace("−", "-").strip()
+
+    if is_currency is not False:
+        m_rap = RS_A_P_RE.match(s_clean)
+        if m_rap:
+            rupees_str, a_str, p_str = m_rap.group(1), m_rap.group(2), m_rap.group(3)
+            annas, pies = int(a_str), int(p_str)
+            if 0 <= annas < 16 and 0 <= pies < 12:
+                rupees = int(rupees_str.replace(",", ""))
+                sign = -1 if rupees_str.startswith("-") else 1
+                val = round(sign * (abs(rupees) + annas / 16.0 + pies / 192.0), 6)
+                return ParsedCell(
+                    raw=raw,
+                    value=val,
+                    footnote_marker=fn_marker,
+                    currency_unit="Rs.a.p.",
+                )
+
+    if is_currency is True:
+        m_ra = RS_A_RE.match(s_clean)
+        if m_ra:
+            rupees_str, a_str = m_ra.group(1), m_ra.group(2)
+            annas = int(a_str)
+            if 0 <= annas < 16:
+                rupees = int(rupees_str.replace(",", ""))
+                sign = -1 if rupees_str.startswith("-") else 1
+                val = round(sign * (abs(rupees) + annas / 16.0), 6)
+                return ParsedCell(
+                    raw=raw,
+                    value=val,
+                    footnote_marker=fn_marker,
+                    currency_unit="Rs.a.p.",
+                )
+        s_clean = re.sub(r"^Rs\.?\s*", "", s_clean, flags=re.IGNORECASE)
+
+    norm = s_clean.replace(",", "").replace(" ", "")
     try:
-        return ParsedCell(raw=raw, value=float(norm), footnote_marker=fn_marker)
+        return ParsedCell(
+            raw=raw,
+            value=float(norm),
+            footnote_marker=fn_marker,
+            currency_unit="Rs.a.p." if is_currency is True else None,
+        )
     except ValueError:
         return ParsedCell(raw=raw, value=None, footnote_marker=fn_marker)
 
@@ -119,22 +320,67 @@ def expand_ditto_label(row_label: str, prev_prefix: str | None) -> tuple[str, st
     return s, prev_prefix
 
 
+def _norm_hdr_token(text: str) -> str:
+    s = " ".join(str(text or "").split()).lower()
+    s = _TRAILING_PUNCT_RE.sub("", s).strip()
+    return s
+
+
 def _leaf_header(col: dict[str, Any]) -> str:
     hp = col.get("header_path") or []
-    return hp[-1].strip().lower().rstrip(".") if hp else ""
+    return _norm_hdr_token(hp[-1]) if hp else ""
 
 
 def _parent_header(col: dict[str, Any]) -> str:
     hp = col.get("header_path") or []
-    return " > ".join(h.strip().lower().rstrip(".") for h in hp[:-1])
+    return " > ".join(_norm_hdr_token(h) for h in hp[:-1])
+
+
+def _norm_sub_segment(seg: str) -> str:
+    s = _norm_hdr_token(seg)
+    s = s.replace("years of agr", "years of age")
+    if s == "male":
+        return "males"
+    if s == "female":
+        return "females"
+    if s in ("persons", "both sexes"):
+        return "total"
+    return s
+
+
+def _canonical_leaf_metric(leaf: str) -> str:
+    s = _norm_hdr_token(leaf)
+    if s in ("no. of persons", "number of persons", "no of persons", "persons"):
+        return "num_persons"
+    if "unable" in s and "read and write" in s:
+        return "num_illiterate"
+    if "not actually under instruction" in s and "able" in s:
+        return "num_literate_not_school"
+    if "under instruction" in s and "able" not in s and "can read" not in s:
+        return "num_under_instruction"
+    if ("able to read and write" in s or "can read and write" in s) and "percentage" not in s:
+        return "num_literate"
+    if s in ("male", "males"):
+        return "males"
+    if s in ("female", "females"):
+        return "females"
+    if s in ("total", "both sexes"):
+        return "total"
+    return s
 
 
 def detect_mf_total_triples(columns: list[dict[str, Any]]) -> list[tuple[int, int, int]]:
     """Detect adjacent (Males, Females, Total) column triples sharing a parent header."""
     triples: list[tuple[int, int, int]] = []
     for i in range(len(columns) - 2):
-        h0, h1, h2 = _leaf_header(columns[i]), _leaf_header(columns[i + 1]), _leaf_header(columns[i + 2])
-        p0, p1, p2 = _parent_header(columns[i]), _parent_header(columns[i + 1]), _parent_header(columns[i + 2])
+        if any(is_non_additive_column(columns[k]) for k in (i, i + 1, i + 2)):
+            continue
+        h0 = _leaf_header(columns[i])
+        h1 = _leaf_header(columns[i + 1])
+        h2 = _leaf_header(columns[i + 2])
+        p0 = _parent_header(columns[i])
+        p1 = _parent_header(columns[i + 1])
+        p2 = _parent_header(columns[i + 2])
         if (
             h0 in ("male", "males")
             and h1 in ("female", "females")
@@ -146,18 +392,28 @@ def detect_mf_total_triples(columns: list[dict[str, Any]]) -> list[tuple[int, in
 
 
 def detect_split_total_groups(columns: list[dict[str, Any]]) -> list[tuple[int, list[int]]]:
-    """Detect (Total X = Part1 X + Part2 X) groups such as 1951 Table B-II livelihood splits."""
+    """Detect hierarchical (Total X = Part1 X + Part2 X) splits with non-empty super-prefix.
+
+    Never matches top-level groups when `super_prefix == ""` (those are handled separately
+    by `detect_cross_religion_groups` only on complete/stitched tables).
+    """
     groups: list[tuple[int, list[int]]] = []
-    # Find columns whose parent header contains 'total' and whose leaf is 'males'/'females'
     for idx, col in enumerate(columns):
+        if is_non_additive_column(col):
+            continue
         leaf = _leaf_header(col)
         parent = _parent_header(col)
-        if leaf in ("male", "males", "female", "females") and parent.endswith("total"):
+        if leaf in ("male", "males", "female", "females", "total", "persons") and parent.endswith(
+            "total"
+        ):
             super_prefix = parent[: -len("total")].rstrip(" >")
+            if not super_prefix:
+                continue
             parts = [
                 j
                 for j, other in enumerate(columns)
                 if j != idx
+                and not is_non_additive_column(other)
                 and _leaf_header(other) == leaf
                 and _parent_header(other).startswith(super_prefix)
                 and not _parent_header(other).endswith("total")
@@ -167,14 +423,218 @@ def detect_split_total_groups(columns: list[dict[str, Any]]) -> list[tuple[int, 
     return groups
 
 
+def detect_literacy_breakdown_groups(
+    columns: list[dict[str, Any]],
+) -> list[tuple[int, list[int]]]:
+    """Detect Bombay Form No. III literacy splits (No. of persons == Under instruction + Able + Unable)."""
+    by_parent: dict[str, list[int]] = {}
+    for idx, col in enumerate(columns):
+        if is_non_additive_column(col):
+            continue
+        parent = _parent_header(col)
+        if parent:
+            by_parent.setdefault(parent, []).append(idx)
+
+    groups: list[tuple[int, list[int]]] = []
+    for col_idxs in by_parent.values():
+        if len(col_idxs) < 3:
+            continue
+        tot_candidates = [
+            i for i in col_idxs if _canonical_leaf_metric(_leaf_header(columns[i])) == "num_persons"
+        ]
+        if len(tot_candidates) != 1:
+            continue
+        tot_i = tot_candidates[0]
+        parts = [
+            i
+            for i in col_idxs
+            if i != tot_i
+            and _canonical_leaf_metric(_leaf_header(columns[i]))
+            in ("num_under_instruction", "num_literate_not_school", "num_illiterate")
+        ]
+        if len(parts) >= 2 and len(parts) == len(col_idxs) - 1:
+            groups.append((tot_i, parts))
+    return groups
+
+
+def _is_total_top_token(tok: str) -> bool:
+    return tok in _TOTAL_TOP_GROUPS or tok.startswith(("population of all ", "total population"))
+
+
+def _strip_total_prefix_sub(col: dict[str, Any], prefix_len: int) -> tuple[str, tuple[str, ...]] | None:
+    hp = [_norm_hdr_token(h) for h in (col.get("header_path") or [])]
+    if len(hp) <= prefix_len:
+        return None
+    rem = hp[prefix_len:]
+    head = rem[0]
+    if _is_total_top_token(head):
+        if len(rem) < 2:
+            return None
+        return head, tuple(_norm_sub_segment(x) for x in rem[1:])
+    if head.startswith("total "):
+        rest = head[len("total ") :].strip()
+        return "total", tuple(_norm_sub_segment(x) for x in [rest, *rem[1:]])
+    return None
+
+
+def detect_cross_religion_groups(columns: list[dict[str, Any]]) -> list[tuple[int, list[int]]]:
+    """Detect top-level / shared-prefix cross-religion & cross-group totals (II.A, III.A, Towns)."""
+    if len(columns) < 3:
+        return []
+
+    # Check if columns share a non-total outer prefix (e.g. 'Details of Population.')
+    first_tokens = {
+        _norm_hdr_token(c["header_path"][0])
+        for c in columns
+        if len(c.get("header_path") or []) >= 2
+    }
+    candidate_prefixes = [0]
+    if len(first_tokens) == 1:
+        only_first = next(iter(first_tokens))
+        if not _is_total_top_token(only_first):
+            candidate_prefixes.append(1)
+
+    groups: list[tuple[int, list[int]]] = []
+    seen_targets: set[int] = set()
+
+    for pref_len in candidate_prefixes:
+        mode_a_cands: list[tuple[int, list[int], set[str], tuple[str, ...]]] = []
+        mode_b_cands: list[tuple[int, list[int], set[str]]] = []
+
+        # Collect Mode A & Mode B candidates first so partial subset matches (missing a superheader
+        # or spine-clipped religion group) do not assert incomplete cross-religion equalities.
+        for idx, col in enumerate(columns):
+            if idx in seen_targets or is_non_additive_column(col):
+                continue
+            parsed_tot = _strip_total_prefix_sub(col, pref_len)
+            if parsed_tot is None:
+                continue
+            _, tot_sub = parsed_tot
+            tot_hp = [_norm_hdr_token(h) for h in (col.get("header_path") or [])]
+            tot_pref = tuple(tot_hp[:pref_len])
+
+            # Mode A: exact sub-header match (II.A, Population in Towns, Statement B)
+            exact_parts: list[int] = []
+            exact_groups: set[str] = set()
+            for j, other in enumerate(columns):
+                if j == idx or is_non_additive_column(other):
+                    continue
+                ohp = [_norm_hdr_token(h) for h in (other.get("header_path") or [])]
+                if len(ohp) < pref_len + 2 or tuple(ohp[:pref_len]) != tot_pref:
+                    continue
+                o_top = ohp[pref_len]
+                if _is_total_top_token(o_top) or o_top.startswith("total "):
+                    continue
+                o_sub = tuple(_norm_sub_segment(x) for x in ohp[pref_len + 1 :])
+                if o_sub == tot_sub:
+                    exact_parts.append(j)
+                    exact_groups.add(o_top)
+
+            if len(exact_groups) >= 2 and exact_groups != {"christians", "others"}:
+                mode_a_cands.append((idx, exact_parts, exact_groups, tot_sub))
+                continue
+
+            # Mode B: cross-bucket leaf metric match (III.A: 5 religions x 3 age buckets -> Total Pop)
+            if len(tot_sub) == 1:
+                tot_metric = _canonical_leaf_metric(tot_sub[0])
+                if tot_metric in ("num_persons", "num_literate", "males", "females"):
+                    by_group: dict[str, list[tuple[int, str]]] = {}
+                    for j, other in enumerate(columns):
+                        if j == idx or is_non_additive_column(other):
+                            continue
+                        ohp = [_norm_hdr_token(h) for h in (other.get("header_path") or [])]
+                        if len(ohp) != len(tot_hp) + 1 or tuple(ohp[:pref_len]) != tot_pref:
+                            continue
+                        o_top = ohp[pref_len]
+                        if _is_total_top_token(o_top) or o_top.startswith("total "):
+                            continue
+                        if _canonical_leaf_metric(ohp[-1]) == tot_metric:
+                            bucket = _norm_sub_segment(ohp[-2])
+                            by_group.setdefault(o_top, []).append((j, bucket))
+
+                    if (
+                        len(by_group) >= 2
+                        and set(by_group) != {"christians", "others"}
+                        and all(len({b for _, b in v}) == len(v) for v in by_group.values())
+                    ):
+                        part_indices = [j for items in by_group.values() for j, _ in items]
+                        mode_b_cands.append((idx, part_indices, set(by_group)))
+
+        max_a = max((len(g) for _, _, g, _ in mode_a_cands), default=0)
+        for idx, parts, egroups, tsub in mode_a_cands:
+            if len(egroups) < max_a:
+                continue
+            # Also skip if an ungrouped single-level column shares this exact leaf subheader
+            # (indicates a religion column lost its superheader prefix in OCR/tiling).
+            has_orphan = False
+            if len(tsub) == 1:
+                for j, other in enumerate(columns):
+                    if j == idx or j in parts or is_non_additive_column(other):
+                        continue
+                    ohp = [_norm_hdr_token(h) for h in (other.get("header_path") or [])]
+                    if len(ohp) == 1 and _norm_sub_segment(ohp[0]) == tsub[0]:
+                        has_orphan = True
+                        break
+            if not has_orphan:
+                groups.append((idx, parts))
+                seen_targets.add(idx)
+
+        max_b = max((len(g) for _, _, g in mode_b_cands), default=0)
+        for idx, parts, bgroups in mode_b_cands:
+            if len(bgroups) < max_b:
+                continue
+            groups.append((idx, parts))
+            seen_targets.add(idx)
+
+    # Also detect standalone Total Population == Total Males + Total Females (e.g. Statement B)
+    tot_pop_cols = [
+        i
+        for i, c in enumerate(columns)
+        if i not in seen_targets
+        and not is_non_additive_column(c)
+        and len(c.get("header_path") or []) == 1
+        and _norm_hdr_token(c["header_path"][0]) in ("total population", "total")
+    ]
+    if len(tot_pop_cols) == 1:
+        tp_idx = tot_pop_cols[0]
+        m_cols = [
+            i
+            for i, c in enumerate(columns)
+            if not is_non_additive_column(c) and _leaf_header(c) in ("total male", "total males")
+        ]
+        f_cols = [
+            i
+            for i, c in enumerate(columns)
+            if not is_non_additive_column(c)
+            and _leaf_header(c) in ("total female", "total females")
+        ]
+        if len(m_cols) == 1 and len(f_cols) == 1:
+            groups.append((tp_idx, [m_cols[0], f_cols[0]]))
+
+    return groups
+
+
 def detect_percentage_groups(columns: list[dict[str, Any]]) -> list[list[int]]:
-    """Detect contiguous groups of >= 4 columns sharing a 'percentage'/'per cent' parent header."""
+    """Detect contiguous groups of >= 4 columns sharing a percentage-distribution parent header."""
     groups: list[list[int]] = []
     cur_parent: str | None = None
     cur_cols: list[int] = []
     for idx, col in enumerate(columns):
         parent = _parent_header(col)
-        is_pct = "percent" in parent or "per cent" in parent or "%" in parent
+        is_rate_pct = any(
+            k in parent
+            for k in (
+                "able to read",
+                "upon the whole",
+                "on total male",
+                "on total female",
+                "per head",
+                "calculated on preceding",
+            )
+        )
+        is_pct = (
+            ("percent" in parent or "per cent" in parent or "%" in parent) and not is_rate_pct
+        )
         if is_pct and parent == cur_parent:
             cur_cols.append(idx)
         else:
@@ -187,25 +647,1021 @@ def detect_percentage_groups(columns: list[dict[str, Any]]) -> list[list[int]]:
     return groups
 
 
-def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0.30) -> ReconciliationReport:
+def check_printed_col_continuity(columns: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check numeric `printed_col_num` sequence for gaps, duplicates, or out-of-order columns."""
+    numeric_cols: list[tuple[int, int]] = []
+    for idx, col in enumerate(columns):
+        raw_num = str(col.get("printed_col_num") or "").strip().rstrip(".")
+        if raw_num.isdigit():
+            numeric_cols.append((idx, int(raw_num)))
+
+    if not numeric_cols:
+        return {
+            "has_printed_col_nums": False,
+            "count_numeric": 0,
+            "start": None,
+            "end": None,
+            "gaps": [],
+            "duplicates": [],
+            "out_of_order": [],
+            "contiguous_spans": [],
+            "is_continuous": True,
+            "warnings": [],
+        }
+
+    gaps: list[dict[str, Any]] = []
+    out_of_order: list[dict[str, Any]] = []
+    duplicates: list[dict[str, Any]] = []
+    contiguous_spans: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    positions_by_num: dict[int, list[int]] = {}
+    for col_idx, num in numeric_cols:
+        positions_by_num.setdefault(num, []).append(col_idx)
+
+    for prev, curr in itertools.pairwise(numeric_cols):
+        _, prev_num = prev
+        curr_idx, curr_num = curr
+        if curr_num < prev_num:
+            out_of_order.append({"prev": prev_num, "curr": curr_num, "col_index": curr_idx})
+            warnings.append(
+                f"Printed column out of order at col {curr_idx}: {prev_num} -> {curr_num}"
+            )
+        elif curr_num > prev_num + 1:
+            missing = list(range(prev_num + 1, curr_num))
+            gaps.append(
+                {
+                    "after": prev_num,
+                    "before": curr_num,
+                    "missing": missing,
+                    "col_index": curr_idx,
+                }
+            )
+            warnings.append(
+                f"Printed column gap at col {curr_idx}: {prev_num} -> {curr_num} (missing {missing})"
+            )
+
+    for num, idxs in positions_by_num.items():
+        if len(idxs) <= 1:
+            continue
+        is_contig = idxs == list(range(idxs[0], idxs[0] + len(idxs)))
+        parents = {_parent_header(columns[i]) for i in idxs}
+        leaves = [_leaf_header(columns[i]) for i in idxs]
+        shared_parent_subcols = (
+            is_contig
+            and len(parents) == 1
+            and next(iter(parents)) != ""
+            and len(set(leaves)) == len(leaves)
+        )
+        if shared_parent_subcols:
+            contiguous_spans.append({"col_num": num, "col_indices": idxs})
+        else:
+            duplicates.append({"col_num": num, "col_indices": idxs, "contiguous": is_contig})
+            warnings.append(f"Duplicate printed column number {num} at col indices {idxs}")
+
+    is_continuous = not gaps and not out_of_order and not duplicates
+    return {
+        "has_printed_col_nums": True,
+        "count_numeric": len(numeric_cols),
+        "start": numeric_cols[0][1],
+        "end": numeric_cols[-1][1],
+        "gaps": gaps,
+        "duplicates": duplicates,
+        "out_of_order": out_of_order,
+        "contiguous_spans": contiguous_spans,
+        "is_continuous": is_continuous,
+        "warnings": warnings,
+    }
+
+
+def _parse_page_int(raw_page: Any) -> int | None:
+    s = str(raw_page or "").strip()
+    m = _INT_STR_RE.match(s)
+    return int(m.group(1)) if m else None
+
+
+def check_printed_page_continuity(page_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect OCR/print discontinuities in printed page numbers (e.g. '239' between '288' and '290')."""
+    entries: list[dict[str, Any]] = []
+    for idx, rec in enumerate(page_records):
+        ext = rec.get("extraction") if isinstance(rec.get("extraction"), dict) else rec
+        scan_page = rec.get("scan_page")
+        if scan_page is None:
+            sp_list = ext.get("source_scan_pages") or []
+            scan_page = sp_list[0] if sp_list else idx
+        raw_pp = str(ext.get("printed_page_number") or rec.get("printed_page_number") or "").strip()
+        pp_int = _parse_page_int(raw_pp)
+        if pp_int is not None:
+            entries.append(
+                {
+                    "pos": idx,
+                    "scan_page": int(scan_page),
+                    "printed_page": raw_pp,
+                    "printed_page_int": pp_int,
+                }
+            )
+
+    warnings: list[dict[str, Any]] = []
+    outlier_indices: set[int] = set()
+
+    # Pass 1: Isolate bracketed single-page outliers whose immediate neighbors align 1:1
+    for i in range(1, len(entries) - 1):
+        prev, curr, nxt = entries[i - 1], entries[i], entries[i + 1]
+        d_scan_outer = nxt["scan_page"] - prev["scan_page"]
+        d_pp_outer = nxt["printed_page_int"] - prev["printed_page_int"]
+        if d_scan_outer > 0 and d_pp_outer == d_scan_outer:
+            expected = prev["printed_page_int"] + (curr["scan_page"] - prev["scan_page"])
+            if curr["printed_page_int"] != expected:
+                outlier_indices.add(i)
+                if curr["printed_page_int"] < prev["printed_page_int"]:
+                    kind = "backward_jump"
+                elif curr["printed_page_int"] > nxt["printed_page_int"]:
+                    kind = "bracket_spike"
+                else:
+                    kind = "gap_or_jump"
+                warnings.append(
+                    {
+                        "kind": kind,
+                        "scan_page": curr["scan_page"],
+                        "printed_page": curr["printed_page"],
+                        "printed_page_int": curr["printed_page_int"],
+                        "expected_printed_page": expected,
+                        "prev_scan_page": prev["scan_page"],
+                        "prev_printed_page": prev["printed_page"],
+                        "next_scan_page": nxt["scan_page"],
+                        "next_printed_page": nxt["printed_page"],
+                        "message": (
+                            f"Scan n{curr['scan_page']:04d}: printed page "
+                            f"{curr['printed_page']!r} ({kind}), expected {expected}"
+                        ),
+                    }
+                )
+
+    # Pass 2: Check remaining non-outlier sequence for edge/multi-page discontinuities
+    good = [e for i, e in enumerate(entries) if i not in outlier_indices]
+    for i, curr in enumerate(good):
+        prev = good[i - 1] if i > 0 else None
+        nxt = good[i + 1] if i + 1 < len(good) else None
+
+        kind = None
+        if prev is not None and curr["printed_page_int"] < prev["printed_page_int"]:
+            kind = "backward_jump"
+        elif prev is not None and curr["printed_page_int"] == prev["printed_page_int"]:
+            kind = "duplicate_printed_page"
+        elif nxt is not None and curr["printed_page_int"] > nxt["printed_page_int"]:
+            kind = "bracket_spike"
+        elif prev is not None:
+            d_scan = curr["scan_page"] - prev["scan_page"]
+            d_pp = curr["printed_page_int"] - prev["printed_page_int"]
+            if d_scan > 0 and abs(d_pp - d_scan) > 1:
+                kind = "gap_or_jump"
+
+        if kind is not None:
+            warnings.append(
+                {
+                    "kind": kind,
+                    "scan_page": curr["scan_page"],
+                    "printed_page": curr["printed_page"],
+                    "printed_page_int": curr["printed_page_int"],
+                    "expected_printed_page": None,
+                    "prev_scan_page": prev["scan_page"] if prev else None,
+                    "prev_printed_page": prev["printed_page"] if prev else None,
+                    "next_scan_page": nxt["scan_page"] if nxt else None,
+                    "next_printed_page": nxt["printed_page"] if nxt else None,
+                    "message": (
+                        f"Scan n{curr['scan_page']:04d}: printed page "
+                        f"{curr['printed_page']!r} ({kind})"
+                    ),
+                }
+            )
+
+    warnings.sort(key=lambda w: w["scan_page"])
+    return warnings
+
+
+def _norm_geo(text: str) -> str:
+    s = " ".join(str(text or "").split()).lower()
+    s = _LEADING_NUM_RE.sub("", s).strip()
+    s = _TRAILING_PUNCT_RE.sub("", s).strip()
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _strip_label_dots(label: str) -> str:
+    s = " ".join(str(label or "").split())
+    s = re.sub(r"\s*[.…]{2,}\s*", " ", s)
+    s = _TRAILING_PUNCT_RE.sub("", s).strip()
+    return s
+
+
+def _has_sex_token(row: dict[str, Any], sex: str) -> bool:
+    lbl = _strip_label_dots(str(row.get("row_label") or ""))
+    gp_tail = _strip_label_dots(str((row.get("group_path") or [""])[-1]))
+    combined = f"{lbl} {gp_tail}"
+    if sex == "male":
+        return bool(_MALE_WORD_RE.search(lbl)) or (not lbl and bool(_MALE_WORD_RE.search(combined)))
+    return bool(_FEMALE_WORD_RE.search(lbl)) or (not lbl and bool(_FEMALE_WORD_RE.search(combined)))
+
+
+def _is_pure_sex_label(row: dict[str, Any], sex: str) -> bool:
+    lbl = _strip_label_dots(str(row.get("row_label") or "")).lower()
+    if not lbl or _TOTAL_WORD_RE.search(lbl):
+        return False
+    if sex == "male":
+        return bool(re.fullmatch(r"males?", lbl))
+    return bool(re.fullmatch(r"females?", lbl))
+
+
+def _is_total_label(row: dict[str, Any]) -> bool:
+    lbl = _strip_label_dots(str(row.get("row_label") or "")).lower()
+    return bool(_TOTAL_WORD_RE.search(lbl)) and not _MALE_WORD_RE.search(lbl) and not _FEMALE_WORD_RE.search(lbl)
+
+
+def _has_total_and_sex(row: dict[str, Any], sex: str) -> bool:
+    lbl = _strip_label_dots(str(row.get("row_label") or "")).lower()
+    gp_tail = _strip_label_dots(str((row.get("group_path") or [""])[-1])).lower()
+    combined = f"{lbl} {gp_tail}"
+    has_tot = bool(_TOTAL_WORD_RE.search(combined)) or row.get("row_type") in ("subtotal", "total")
+    if sex == "male":
+        return has_tot and bool(_MALE_WORD_RE.search(combined)) and not _FEMALE_WORD_RE.search(combined)
+    return has_tot and bool(_FEMALE_WORD_RE.search(combined))
+
+
+def _is_approx_sexual_row(row: dict[str, Any]) -> bool:
+    lbl = str(row.get("row_label") or "").lower()
+    return "approximate sexual" in lbl or ("approx" in lbl and "sexual" in lbl)
+
+
+def _is_not_distinguished_row(row: dict[str, Any]) -> bool:
+    return "not distinguished" in str(row.get("row_label") or "").lower()
+
+
+def _is_grand_total_row(row: dict[str, Any]) -> bool:
+    lbl = str(row.get("row_label") or "").lower()
+    return (
+        row.get("row_type") == "grand_total"
+        or "grand total" in lbl
+        or "total of presidency" in lbl
+        or "total of the presidency" in lbl
+    )
+
+
+def _group_key(row: dict[str, Any]) -> str:
+    gp = row.get("group_path") or []
+    return _norm_geo(str(gp[0])) if gp else ""
+
+
+def _looks_like_half_table(table: dict[str, Any], columns: list[dict[str, Any]]) -> bool:
+    if table.get("is_facing_spread_half") in ("verso_left", "recto_right"):
+        return True
+    if table.get("page_class") in (
+        "statistical_table_spread_verso",
+        "statistical_table_spread_recto",
+    ):
+        return True
+    if columns:
+        first_pnum = _parse_page_int(columns[0].get("printed_col_num"))
+        if first_pnum is not None and first_pnum > 4:
+            return True
+    return False
+
+
+def _col_tol(base_tol: float, is_currency_flags: list[bool], cols: list[int], cells: list[ParsedCell]) -> float:
+    if any(is_currency_flags[c] for c in cols if c < len(is_currency_flags)):
+        return max(base_tol, 1e-4)
+    if any(pc.currency_unit == "Rs.a.p." for pc in cells):
+        return max(base_tol, 1e-4)
+    return base_tol
+
+
+def _detect_straddled_spans_for_group(
+    group_rows: list[int],
+    parsed_by_pos: dict[int, list[ParsedCell]],
+    columns: list[dict[str, Any]],
+    skip_col: list[bool],
+) -> list[tuple[int, int]]:
+    """Find disjoint column spans [start, end] containing straddled/spanned cells in a group."""
+    n_cols = len(columns)
+    raw_spans: list[tuple[int, int]] = []
+
+    # 1. Explicit [unsexed] + contiguous [spanned] spans
+    for pos in group_rows:
+        p_cells = parsed_by_pos[pos]
+        c = 0
+        while c < n_cols:
+            pc = p_cells[c]
+            if pc.is_straddled and not pc.is_spanned_placeholder and not skip_col[c]:
+                end = c
+                while end + 1 < n_cols and p_cells[end + 1].is_spanned_placeholder and not skip_col[end + 1]:
+                    end += 1
+                if end > c:
+                    raw_spans.append((c, end))
+                c = end + 1
+            else:
+                c += 1
+
+    # 2. (Males, Females) column pairs where any row has is_straddled
+    for c in range(n_cols - 1):
+        if skip_col[c] or skip_col[c + 1]:
+            continue
+        if (
+            _leaf_header(columns[c]) in ("male", "males")
+            and _leaf_header(columns[c + 1]) in ("female", "females")
+            and _parent_header(columns[c]) == _parent_header(columns[c + 1])
+            and any(
+                parsed_by_pos[pos][c].is_straddled or parsed_by_pos[pos][c + 1].is_straddled
+                for pos in group_rows
+            )
+        ):
+            raw_spans.append((c, c + 1))
+
+    if not raw_spans:
+        return []
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = [raw_spans[0]]
+    for s, e in raw_spans[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _row_span_value(p_cells: list[ParsedCell], start: int, end: int) -> tuple[float | None, bool]:
+    """Return (sum of non-placeholder numeric cells across [start..end], has_illegible)."""
+    span = p_cells[start : end + 1]
+    if any(pc.is_illegible for pc in span):
+        return None, True
+    vals = [pc.value for pc in span if not pc.is_spanned_placeholder and pc.value is not None]
+    if not vals:
+        if any(not pc.is_spanned_placeholder and pc.value is None for pc in span):
+            return None, False
+        return 0.0, False
+    if any(not pc.is_spanned_placeholder and pc.value is None for pc in span):
+        return None, False
+    return sum(vals), False
+
+
+def _is_top_down_table(
+    rows: list[dict[str, Any]],
+) -> bool:
+    """Return True if summary `subtotal` rows appear BEFORE their `group_path`-matched children."""
+    non_sec = [r for r in rows if r.get("row_type") != "section_header"]
+    if len(non_sec) < 2:
+        return False
+    for idx, r in enumerate(non_sec):
+        if r.get("row_type") == "subtotal":
+            sub_lbl = _norm_geo(str(r.get("row_label") or ""))
+            if not sub_lbl:
+                continue
+            for nxt in non_sec[idx + 1 :]:
+                n_type = nxt.get("row_type")
+                if n_type in ("subtotal", "total", "grand_total"):
+                    break
+                if n_type == "data":
+                    gps = {_norm_geo(str(g)) for g in (nxt.get("group_path") or [])}
+                    if sub_lbl in gps:
+                        return True
+    return False
+
+
+def _check_group_sum(
+    checks: list[CheckResult],
+    rule_name: str,
+    data_positions: list[int],
+    summary_pos: int,
+    rows: list[dict[str, Any]],
+    row_idx_by_pos: dict[int, int],
+    parsed_by_pos: dict[int, list[ParsedCell]],
+    columns: list[dict[str, Any]],
+    skip_col: list[bool],
+    is_currency_col: list[bool],
+    tol: float,
+) -> None:
+    """Verify vertical additive sum of `data_positions` into `summary_pos`, handling straddled spans."""
+    if not data_positions:
+        return
+    sum_row = rows[summary_pos]
+    sum_idx = row_idx_by_pos[summary_pos]
+    sum_lbl = str(sum_row.get("row_label") or "")
+    all_positions = [*data_positions, summary_pos]
+    all_row_indices = [row_idx_by_pos[p] for p in all_positions]
+
+    spans = _detect_straddled_spans_for_group(all_positions, parsed_by_pos, columns, skip_col)
+    covered_cols: set[int] = set()
+    for s, e in spans:
+        covered_cols.update(range(s, e + 1))
+        cols_list = list(range(s, e + 1))
+        running = 0.0
+        has_ill = False
+        has_none = False
+        used_cells: list[ParsedCell] = []
+        for p in data_positions:
+            v, ill = _row_span_value(parsed_by_pos[p], s, e)
+            used_cells.extend(parsed_by_pos[p][s : e + 1])
+            if ill:
+                has_ill = True
+                break
+            if v is None:
+                has_none = True
+                break
+            running += v
+        sv, s_ill = _row_span_value(parsed_by_pos[summary_pos], s, e)
+        used_cells.extend(parsed_by_pos[summary_pos][s : e + 1])
+        if has_ill or s_ill:
+            checks.append(
+                CheckResult(
+                    rule=rule_name,
+                    status="skipped_illegible",
+                    row_index=sum_idx,
+                    row_label=sum_lbl,
+                    col_indices=cols_list,
+                    row_indices=all_row_indices,
+                )
+            )
+            continue
+        if has_none or sv is None:
+            continue
+        ctol = _col_tol(tol, is_currency_col, cols_list, used_cells)
+        diff = running - sv
+        checks.append(
+            CheckResult(
+                rule=rule_name,
+                status="pass" if abs(diff) <= ctol else "fail",
+                row_index=sum_idx,
+                row_label=sum_lbl,
+                col_indices=cols_list,
+                computed=round(running, 6),
+                printed=round(sv, 6),
+                diff=round(diff, 6),
+                row_indices=all_row_indices,
+            )
+        )
+
+    for c_idx in range(len(columns)):
+        if skip_col[c_idx] or c_idx in covered_cols:
+            continue
+        col_cells = [parsed_by_pos[p][c_idx] for p in data_positions]
+        tot_cell = parsed_by_pos[summary_pos][c_idx]
+        if tot_cell.is_illegible or any(pc.is_illegible for pc in col_cells):
+            checks.append(
+                CheckResult(
+                    rule=rule_name,
+                    status="skipped_illegible",
+                    row_index=sum_idx,
+                    row_label=sum_lbl,
+                    col_indices=[c_idx],
+                    row_indices=all_row_indices,
+                )
+            )
+            continue
+        if tot_cell.value is None or any(pc.value is None for pc in col_cells):
+            continue
+        comp = sum(pc.value for pc in col_cells)  # type: ignore[misc]
+        ctol = _col_tol(tol, is_currency_col, [c_idx], [*col_cells, tot_cell])
+        diff = comp - tot_cell.value
+        checks.append(
+            CheckResult(
+                rule=rule_name,
+                status="pass" if abs(diff) <= ctol else "fail",
+                row_index=sum_idx,
+                row_label=sum_lbl,
+                col_indices=[c_idx],
+                computed=round(comp, 6),
+                printed=round(tot_cell.value, 6),
+                diff=round(diff, 6),
+                row_indices=all_row_indices,
+            )
+        )
+
+
+def _check_not_distinguished_split(
+    checks: list[CheckResult],
+    rule_name: str,
+    data_positions: list[int],
+    summary_pos: int,
+    nd_pos: int,
+    rows: list[dict[str, Any]],
+    row_idx_by_pos: dict[int, int],
+    parsed_by_pos: dict[int, list[ParsedCell]],
+    columns: list[dict[str, Any]],
+    skip_col: list[bool],
+    is_currency_col: list[bool],
+    tol: float,
+) -> None:
+    """Handle groups with a trailing `Total of ... not distinguished` row for straddled items."""
+    n_cols = len(columns)
+    spans = _detect_straddled_spans_for_group(
+        [*data_positions, summary_pos, nd_pos], parsed_by_pos, columns, skip_col
+    )
+    mixed_spans: list[tuple[int, int]] = []
+    covered_mixed: set[int] = set()
+    for s, e in spans:
+        has_straddled = any(
+            any(parsed_by_pos[p][c].is_straddled for c in range(s, e + 1)) for p in data_positions
+        )
+        has_regular = any(
+            all(not parsed_by_pos[p][c].is_straddled for c in range(s, e + 1))
+            for p in data_positions
+        )
+        if has_straddled and has_regular:
+            mixed_spans.append((s, e))
+            covered_mixed.update(range(s, e + 1))
+
+    # 1. Non-mixed columns check all data_positions against summary_pos normally
+    non_mixed_skip = [skip_col[c] or (c in covered_mixed) for c in range(n_cols)]
+    _check_group_sum(
+        checks=checks,
+        rule_name=rule_name,
+        data_positions=data_positions,
+        summary_pos=summary_pos,
+        rows=rows,
+        row_idx_by_pos=row_idx_by_pos,
+        parsed_by_pos=parsed_by_pos,
+        columns=columns,
+        skip_col=non_mixed_skip,
+        is_currency_col=is_currency_col,
+        tol=tol,
+    )
+
+    # 2. Mixed spans: sex-split rows -> summary_pos per col; straddled rows -> nd_pos per span
+    sum_row = rows[summary_pos]
+    sum_idx = row_idx_by_pos[summary_pos]
+    nd_row = rows[nd_pos]
+    nd_idx = row_idx_by_pos[nd_pos]
+
+    for s, e in mixed_spans:
+        reg_pos = [
+            p
+            for p in data_positions
+            if all(not parsed_by_pos[p][c].is_straddled for c in range(s, e + 1))
+        ]
+        strad_pos = [
+            p
+            for p in data_positions
+            if any(parsed_by_pos[p][c].is_straddled for c in range(s, e + 1))
+        ]
+        for c_idx in range(s, e + 1):
+            col_cells = [parsed_by_pos[p][c_idx] for p in reg_pos]
+            tot_cell = parsed_by_pos[summary_pos][c_idx]
+            if tot_cell.is_illegible or any(pc.is_illegible for pc in col_cells):
+                checks.append(
+                    CheckResult(
+                        rule=rule_name,
+                        status="skipped_illegible",
+                        row_index=sum_idx,
+                        row_label=str(sum_row.get("row_label") or ""),
+                        col_indices=[c_idx],
+                        row_indices=[row_idx_by_pos[p] for p in [*reg_pos, summary_pos]],
+                    )
+                )
+            elif tot_cell.value is not None and all(pc.value is not None for pc in col_cells):
+                comp = sum(pc.value for pc in col_cells)  # type: ignore[misc]
+                diff = comp - tot_cell.value
+                checks.append(
+                    CheckResult(
+                        rule=rule_name,
+                        status="pass" if abs(diff) <= tol else "fail",
+                        row_index=sum_idx,
+                        row_label=str(sum_row.get("row_label") or ""),
+                        col_indices=[c_idx],
+                        computed=round(comp, 6),
+                        printed=round(tot_cell.value, 6),
+                        diff=round(diff, 6),
+                        row_indices=[row_idx_by_pos[p] for p in [*reg_pos, summary_pos]],
+                    )
+                )
+
+        if strad_pos:
+            cols_list = list(range(s, e + 1))
+            running = 0.0
+            has_ill = False
+            has_none = False
+            for p in strad_pos:
+                v, ill = _row_span_value(parsed_by_pos[p], s, e)
+                if ill:
+                    has_ill = True
+                    break
+                if v is None:
+                    has_none = True
+                    break
+                running += v
+            nd_v, nd_ill = _row_span_value(parsed_by_pos[nd_pos], s, e)
+            r_inds = [row_idx_by_pos[p] for p in [*strad_pos, nd_pos]]
+            if has_ill or nd_ill:
+                checks.append(
+                    CheckResult(
+                        rule=rule_name,
+                        status="skipped_illegible",
+                        row_index=nd_idx,
+                        row_label=str(nd_row.get("row_label") or ""),
+                        col_indices=cols_list,
+                        row_indices=r_inds,
+                    )
+                )
+            elif not has_none and nd_v is not None:
+                diff = running - nd_v
+                checks.append(
+                    CheckResult(
+                        rule=rule_name,
+                        status="pass" if abs(diff) <= tol else "fail",
+                        row_index=nd_idx,
+                        row_label=str(nd_row.get("row_label") or ""),
+                        col_indices=cols_list,
+                        computed=round(running, 6),
+                        printed=round(nd_v, 6),
+                        diff=round(diff, 6),
+                        row_indices=r_inds,
+                    )
+                )
+
+
+def _run_approx_sexual_checks(
+    checks: list[CheckResult],
+    rows: list[dict[str, Any]],
+    row_idx_by_pos: dict[int, int],
+    parsed_by_pos: dict[int, list[ParsedCell]],
+    columns: list[dict[str, Any]],
+    skip_col: list[bool],
+    tol: float,
+) -> None:
+    """Verify `Approximate Sexual` M + F == parent unsexed row for each (Males, Females) pair."""
+    n_cols = len(columns)
+    mf_pairs = [
+        (c, c + 1)
+        for c in range(n_cols - 1)
+        if not skip_col[c]
+        and not skip_col[c + 1]
+        and _leaf_header(columns[c]) in ("male", "males")
+        and _leaf_header(columns[c + 1]) in ("female", "females")
+        and _parent_header(columns[c]) == _parent_header(columns[c + 1])
+    ]
+    if not mf_pairs:
+        return
+
+    prev_parent_pos: int | None = None
+    for pos, r in enumerate(rows):
+        if pos not in parsed_by_pos:
+            continue
+        r_type = r.get("row_type")
+        if _is_approx_sexual_row(r):
+            if prev_parent_pos is None:
+                continue
+            p_cells_parent = parsed_by_pos[prev_parent_pos]
+            p_cells_approx = parsed_by_pos[pos]
+            parent_idx = row_idx_by_pos[prev_parent_pos]
+            approx_idx = row_idx_by_pos[pos]
+            lbl = str(r.get("row_label") or "")
+            for c_m, c_f in mf_pairs:
+                pm_p, pf_p = p_cells_parent[c_m], p_cells_parent[c_f]
+                pm_a, pf_a = p_cells_approx[c_m], p_cells_approx[c_f]
+                if pm_p.is_illegible or pf_p.is_illegible or pm_a.is_illegible or pf_a.is_illegible:
+                    checks.append(
+                        CheckResult(
+                            rule="vertical_approx_sexual_split",
+                            status="skipped_illegible",
+                            row_index=approx_idx,
+                            row_label=lbl,
+                            col_indices=[c_m, c_f],
+                            row_indices=[parent_idx, approx_idx],
+                        )
+                    )
+                    continue
+                is_parent_unsexed = (
+                    pm_p.is_straddled
+                    and pm_p.value is not None
+                    and (pf_p.is_spanned_placeholder or pf_p.is_nil)
+                ) or (
+                    pm_p.value is not None
+                    and pm_p.value > 0
+                    and (pf_p.is_nil or pf_p.is_spanned_placeholder)
+                    and pm_a.value is not None
+                    and pf_a.value is not None
+                    and (pm_a.value + pf_a.value) > 0
+                )
+                if not is_parent_unsexed:
+                    continue
+                if pm_a.value is None or pf_a.value is None or pm_p.value is None:
+                    continue
+                comp = pm_a.value + pf_a.value
+                diff = comp - pm_p.value
+                checks.append(
+                    CheckResult(
+                        rule="vertical_approx_sexual_split",
+                        status="pass" if abs(diff) <= tol else "fail",
+                        row_index=approx_idx,
+                        row_label=lbl,
+                        col_indices=[c_m, c_f],
+                        computed=round(comp, 6),
+                        printed=round(pm_p.value, 6),
+                        diff=round(diff, 6),
+                        row_indices=[parent_idx, approx_idx],
+                    )
+                )
+        elif r_type == "data":
+            prev_parent_pos = pos
+        else:
+            prev_parent_pos = None
+
+
+def _run_vertical_checks(
+    checks: list[CheckResult],
+    rows: list[dict[str, Any]],
+    row_idx_by_pos: dict[int, int],
+    parsed_by_pos: dict[int, list[ParsedCell]],
+    columns: list[dict[str, Any]],
+    skip_col: list[bool],
+    is_currency_col: list[bool],
+    tol: float,
+) -> None:
+    """Execute all vertical reconciliation rules (top-down, entity triples, sex-stratified, group/grand totals)."""
+    _run_approx_sexual_checks(
+        checks, rows, row_idx_by_pos, parsed_by_pos, columns, skip_col, tol
+    )
+
+    non_sec_positions = [
+        pos for pos in range(len(rows)) if pos in parsed_by_pos and not _is_approx_sexual_row(rows[pos])
+    ]
+    if not non_sec_positions:
+        return
+
+    # Top-down tables (e.g. 1951 Table B-II where subtotal precedes its group_path children)
+    if _is_top_down_table(rows):
+        for idx, pos in enumerate(non_sec_positions):
+            r = rows[pos]
+            if r.get("row_type") != "subtotal":
+                continue
+            sub_lbl = _norm_geo(str(r.get("row_label") or ""))
+            if not sub_lbl:
+                continue
+            children: list[int] = []
+            for n_pos in non_sec_positions[idx + 1 :]:
+                nr = rows[n_pos]
+                if nr.get("row_type") in ("subtotal", "total", "grand_total"):
+                    break
+                if nr.get("row_type") == "data":
+                    gps = {_norm_geo(str(g)) for g in (nr.get("group_path") or [])}
+                    if sub_lbl in gps:
+                        children.append(n_pos)
+            if children:
+                _check_group_sum(
+                    checks=checks,
+                    rule_name="vertical_group_subtotal",
+                    data_positions=children,
+                    summary_pos=pos,
+                    rows=rows,
+                    row_idx_by_pos=row_idx_by_pos,
+                    parsed_by_pos=parsed_by_pos,
+                    columns=columns,
+                    skip_col=skip_col,
+                    is_currency_col=is_currency_col,
+                    tol=tol,
+                )
+        return
+
+    # Bottom-up tables: detect 3-row [Males, Females, Total/subtotal] entity blocks first
+    consumed: set[int] = set()
+    entity_summary_positions: list[int] = []
+    k = 0
+    while k + 2 < len(non_sec_positions):
+        p0, p1, p2 = non_sec_positions[k], non_sec_positions[k + 1], non_sec_positions[k + 2]
+        r0, r1, r2 = rows[p0], rows[p1], rows[p2]
+        if (
+            r0.get("row_type") == "data"
+            and r1.get("row_type") == "data"
+            and r2.get("row_type") in ("subtotal", "total", "grand_total")
+            and _is_pure_sex_label(r0, "male")
+            and _is_pure_sex_label(r1, "female")
+            and _is_total_label(r2)
+        ):
+            _check_group_sum(
+                checks=checks,
+                rule_name="vertical_entity_mf_total",
+                data_positions=[p0, p1],
+                summary_pos=p2,
+                rows=rows,
+                row_idx_by_pos=row_idx_by_pos,
+                parsed_by_pos=parsed_by_pos,
+                columns=columns,
+                skip_col=skip_col,
+                is_currency_col=is_currency_col,
+                tol=tol,
+            )
+            consumed.update((p0, p1, p2))
+            entity_summary_positions.append(p2)
+            k += 3
+        else:
+            k += 1
+
+    # Walk remaining rows for group subtotals, sex-stratified totals, and grand totals
+    summary_types = ("subtotal", "total", "grand_total")
+    n_summary_total = sum(
+        1 for pos in non_sec_positions if rows[pos].get("row_type") in summary_types
+    )
+    single_summary_only = (
+        n_summary_total == 1
+        and rows[
+            next(p for p in non_sec_positions if rows[p].get("row_type") in summary_types)
+        ].get("row_type")
+        in ("total", "grand_total")
+    )
+    default_rule = "vertical_col_sum" if single_summary_only else "vertical_group_subtotal"
+
+    group_data: list[int] = []
+    group_summaries: list[int] = list(entity_summary_positions)
+    idx = 0
+    while idx < len(non_sec_positions):
+        pos = non_sec_positions[idx]
+        if pos in consumed:
+            idx += 1
+            continue
+        r = rows[pos]
+        r_type = r.get("row_type")
+        lbl = str(r.get("row_label") or "")
+
+        if r_type == "data":
+            if "total" not in lbl.lower():
+                group_data.append(pos)
+            idx += 1
+            continue
+
+        if r_type not in summary_types:
+            idx += 1
+            continue
+
+        # Filter group_data to the summary row's own top-level group when multi-summary table
+        filtered_data = list(group_data)
+        s_gkey = _group_key(r)
+        if n_summary_total >= 2 and s_gkey:
+            filtered_data = [
+                dp for dp in group_data if not _group_key(rows[dp]) or _group_key(rows[dp]) == s_gkey
+            ]
+
+        # Check sex-stratified summary pair (Total Males, Total Females, optional Grand Total)
+        if idx + 1 < len(non_sec_positions):
+            pos_next = non_sec_positions[idx + 1]
+            r_next = rows[pos_next]
+            if (
+                pos_next not in consumed
+                and r_next.get("row_type") in ("subtotal", "total")
+                and _has_total_and_sex(r, "male")
+                and _has_total_and_sex(r_next, "female")
+            ):
+                males_data = [dp for dp in filtered_data if _has_sex_token(rows[dp], "male")]
+                females_data = [dp for dp in filtered_data if _has_sex_token(rows[dp], "female")]
+                _check_group_sum(
+                    checks,
+                    "vertical_group_subtotal",
+                    males_data,
+                    pos,
+                    rows,
+                    row_idx_by_pos,
+                    parsed_by_pos,
+                    columns,
+                    skip_col,
+                    is_currency_col,
+                    tol,
+                )
+                _check_group_sum(
+                    checks,
+                    "vertical_group_subtotal",
+                    females_data,
+                    pos_next,
+                    rows,
+                    row_idx_by_pos,
+                    parsed_by_pos,
+                    columns,
+                    skip_col,
+                    is_currency_col,
+                    tol,
+                )
+                adv = 2
+                if idx + 2 < len(non_sec_positions):
+                    pos_gt = non_sec_positions[idx + 2]
+                    r_gt = rows[pos_gt]
+                    if (
+                        pos_gt not in consumed
+                        and r_gt.get("row_type") in ("grand_total", "total")
+                        and not _has_sex_token(r_gt, "male")
+                        and not _has_sex_token(r_gt, "female")
+                    ):
+                        _check_group_sum(
+                            checks,
+                            "vertical_sex_stratified_total",
+                            [pos, pos_next],
+                            pos_gt,
+                            rows,
+                            row_idx_by_pos,
+                            parsed_by_pos,
+                            columns,
+                            skip_col,
+                            is_currency_col,
+                            tol,
+                        )
+                        group_summaries.append(pos_gt)
+                        adv = 3
+                group_data = []
+                idx += adv
+                continue
+
+        # Check table-wide grand total after intermediate group summaries
+        is_last = idx == len(non_sec_positions) - 1
+        last_sum_gkey = _group_key(rows[group_summaries[-1]]) if group_summaries else ""
+        if not filtered_data and len(group_summaries) >= 2 and (
+            _is_grand_total_row(r)
+            or (r_type == "total" and is_last and (not s_gkey or s_gkey != last_sum_gkey))
+        ):
+            _check_group_sum(
+                checks,
+                "vertical_grand_total",
+                group_summaries,
+                pos,
+                rows,
+                row_idx_by_pos,
+                parsed_by_pos,
+                columns,
+                skip_col,
+                is_currency_col,
+                tol,
+            )
+            group_data = []
+            idx += 1
+            continue
+
+        # Check standard group subtotal/total (with optional trailing `not distinguished` row)
+        if filtered_data:
+            if idx + 1 < len(non_sec_positions) and _is_not_distinguished_row(
+                rows[non_sec_positions[idx + 1]]
+            ):
+                nd_pos = non_sec_positions[idx + 1]
+                _check_not_distinguished_split(
+                    checks,
+                    default_rule,
+                    filtered_data,
+                    pos,
+                    nd_pos,
+                    rows,
+                    row_idx_by_pos,
+                    parsed_by_pos,
+                    columns,
+                    skip_col,
+                    is_currency_col,
+                    tol,
+                )
+                group_summaries.append(pos)
+                group_data = []
+                idx += 2
+                continue
+
+            _check_group_sum(
+                checks,
+                default_rule,
+                filtered_data,
+                pos,
+                rows,
+                row_idx_by_pos,
+                parsed_by_pos,
+                columns,
+                skip_col,
+                is_currency_col,
+                tol,
+            )
+            group_summaries.append(pos)
+            group_data = []
+        idx += 1
+
+
+def reconcile_table(
+    table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0.30
+) -> ReconciliationReport:
     """Run all deterministic mathematical checks on an extracted census table."""
     columns = table.get("columns") or []
     rows = table.get("rows") or []
     n_cols = len(columns)
 
+    is_currency_col = [is_currency_column(col) for col in columns]
+    skip_col = [is_non_additive_column(col) for col in columns]
+    col_continuity = check_printed_col_continuity(columns)
+
     width_mismatches: list[int] = []
     illegible_cells: list[tuple[int, int, str]] = []
-    parsed_grid: dict[int, list[ParsedCell]] = {}
+    parsed_by_pos: dict[int, list[ParsedCell]] = {}
+    row_idx_by_pos: dict[int, int] = {}
 
-    for r in rows:
-        r_idx = int(r.get("row_index", -1))
+    for pos, r in enumerate(rows):
+        r_idx = int(r.get("row_index", pos))
+        row_idx_by_pos[pos] = r_idx
         if r.get("row_type") == "section_header":
             continue
         cells = r.get("cells") or []
         if len(cells) != n_cols:
             width_mismatches.append(r_idx)
-        p_cells = [parse_census_number(str(c)) for c in cells]
-        parsed_grid[r_idx] = p_cells
+            continue
+        p_cells = [
+            parse_census_number(str(c), is_currency=is_currency_col[ci])
+            for ci, c in enumerate(cells)
+        ]
+        parsed_by_pos[pos] = p_cells
         for c_idx, pc in enumerate(p_cells):
             if pc.is_illegible:
                 illegible_cells.append((r_idx, c_idx, pc.raw))
@@ -214,11 +1670,9 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0
 
     # 1. Horizontal Males + Females == Total
     for m_i, f_i, t_i in detect_mf_total_triples(columns):
-        for r in rows:
-            r_idx = int(r.get("row_index", -1))
-            p_cells = parsed_grid.get(r_idx)
-            if not p_cells or len(p_cells) != n_cols:
-                continue
+        for pos, p_cells in parsed_by_pos.items():
+            r = rows[pos]
+            r_idx = row_idx_by_pos[pos]
             pm, pf, pt = p_cells[m_i], p_cells[f_i], p_cells[t_i]
             if pm.is_illegible or pf.is_illegible or pt.is_illegible:
                 checks.append(
@@ -226,47 +1680,97 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0
                         rule="horizontal_m_plus_f",
                         status="skipped_illegible",
                         row_index=r_idx,
-                        row_label=r.get("row_label", ""),
+                        row_label=str(r.get("row_label") or ""),
                         col_indices=[m_i, f_i, t_i],
                     )
                 )
                 continue
-            if pm.value is None or pf.value is None or pt.value is None:
+            if pm.is_straddled and pf.is_spanned_placeholder and pm.value is not None:
+                comp = pm.value
+            elif pf.is_straddled and pm.is_spanned_placeholder and pf.value is not None:
+                comp = pf.value
+            elif pm.value is not None and pf.value is not None:
+                comp = pm.value + pf.value
+            else:
                 continue
-            comp = pm.value + pf.value
+            if pt.value is None:
+                continue
+            ctol = _col_tol(tol, is_currency_col, [m_i, f_i, t_i], [pm, pf, pt])
             diff = comp - pt.value
             checks.append(
                 CheckResult(
                     rule="horizontal_m_plus_f",
-                    status="pass" if abs(diff) <= tol else "fail",
+                    status="pass" if abs(diff) <= ctol else "fail",
                     row_index=r_idx,
-                    row_label=r.get("row_label", ""),
+                    row_label=str(r.get("row_label") or ""),
                     col_indices=[m_i, f_i, t_i],
-                    computed=comp,
-                    printed=pt.value,
-                    diff=diff,
+                    computed=round(comp, 6),
+                    printed=round(pt.value, 6),
+                    diff=round(diff, 6),
                 )
             )
 
-    # 2. Horizontal Total X == Part1 X + Part2 X (skip on unstitched facing-spread halves
-    #    where grand-total columns sum across both verso and recto pages)
+    # 2a. Horizontal hierarchical splits (super_prefix != "") on complete/stitched tables
     is_unstitched_half = table.get("is_facing_spread_half") in ("verso_left", "recto_right")
+    split_groups: list[tuple[int, list[int]]] = []
     if not is_unstitched_half:
-        for tot_i, part_indices in detect_split_total_groups(columns):
-            for r in rows:
-                r_idx = int(r.get("row_index", -1))
-                p_cells = parsed_grid.get(r_idx)
-                if not p_cells or len(p_cells) != n_cols:
-                    continue
+        split_groups.extend(detect_split_total_groups(columns))
+    # Self-contained literacy breakdown (e.g. Bombay Form No. III) works on halves too
+    seen_split_targets = {t for t, _ in split_groups}
+    for tot_i, parts in detect_literacy_breakdown_groups(columns):
+        if tot_i not in seen_split_targets:
+            split_groups.append((tot_i, parts))
+
+    for tot_i, part_indices in split_groups:
+        for pos, p_cells in parsed_by_pos.items():
+            r = rows[pos]
+            r_idx = row_idx_by_pos[pos]
+            pt = p_cells[tot_i]
+            p_parts = [p_cells[j] for j in part_indices]
+            if pt.is_illegible or any(p.is_illegible for p in p_parts):
+                checks.append(
+                    CheckResult(
+                        rule="horizontal_split_total",
+                        status="skipped_illegible",
+                        row_index=r_idx,
+                        row_label=str(r.get("row_label") or ""),
+                        col_indices=[tot_i, *part_indices],
+                    )
+                )
+                continue
+            if pt.value is None or any(p.value is None for p in p_parts):
+                continue
+            comp = sum(p.value for p in p_parts)  # type: ignore[misc]
+            ctol = _col_tol(tol, is_currency_col, [tot_i, *part_indices], [pt, *p_parts])
+            diff = comp - pt.value
+            checks.append(
+                CheckResult(
+                    rule="horizontal_split_total",
+                    status="pass" if abs(diff) <= ctol else "fail",
+                    row_index=r_idx,
+                    row_label=str(r.get("row_label") or ""),
+                    col_indices=[tot_i, *part_indices],
+                    computed=round(comp, 6),
+                    printed=round(pt.value, 6),
+                    diff=round(diff, 6),
+                )
+            )
+
+    # 2b. Horizontal cross-religion / cross-group sums (only on complete/stitched tables)
+    if not _looks_like_half_table(table, columns):
+        for tot_i, part_indices in detect_cross_religion_groups(columns):
+            for pos, p_cells in parsed_by_pos.items():
+                r = rows[pos]
+                r_idx = row_idx_by_pos[pos]
                 pt = p_cells[tot_i]
                 p_parts = [p_cells[j] for j in part_indices]
                 if pt.is_illegible or any(p.is_illegible for p in p_parts):
                     checks.append(
                         CheckResult(
-                            rule="horizontal_split_total",
+                            rule="horizontal_cross_religion_sum",
                             status="skipped_illegible",
                             row_index=r_idx,
-                            row_label=r.get("row_label", ""),
+                            row_label=str(r.get("row_label") or ""),
                             col_indices=[tot_i, *part_indices],
                         )
                     )
@@ -274,27 +1778,51 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0
                 if pt.value is None or any(p.value is None for p in p_parts):
                     continue
                 comp = sum(p.value for p in p_parts)  # type: ignore[misc]
+                ctol = _col_tol(tol, is_currency_col, [tot_i, *part_indices], [pt, *p_parts])
                 diff = comp - pt.value
                 checks.append(
                     CheckResult(
-                        rule="horizontal_split_total",
-                        status="pass" if abs(diff) <= tol else "fail",
+                        rule="horizontal_cross_religion_sum",
+                        status="pass" if abs(diff) <= ctol else "fail",
                         row_index=r_idx,
-                        row_label=r.get("row_label", ""),
+                        row_label=str(r.get("row_label") or ""),
                         col_indices=[tot_i, *part_indices],
-                        computed=comp,
-                        printed=pt.value,
-                        diff=diff,
+                        computed=round(comp, 6),
+                        printed=round(pt.value, 6),
+                        diff=round(diff, 6),
                     )
                 )
 
-    # 3. Horizontal 100% percentage distribution checks (e.g. 1872 age-bracket percentages)
+    # 3. Horizontal 100% percentage distribution checks
+    is_verso_half = table.get("is_facing_spread_half") == "verso_left" or (
+        table.get("page_class") == "statistical_table_spread_verso"
+    )
+    is_recto_half = table.get("is_facing_spread_half") == "recto_right" or (
+        table.get("page_class") == "statistical_table_spread_recto"
+    )
     for pct_cols in detect_percentage_groups(columns):
-        for r in rows:
-            r_idx = int(r.get("row_index", -1))
-            p_cells = parsed_grid.get(r_idx)
-            if not p_cells or len(p_cells) != n_cols:
+        # Skip percentage distributions sliced across the gutter on an unstitched half
+        if is_verso_half and pct_cols[-1] == n_cols - 1:
+            last_leaf = _leaf_header(columns[pct_cols[-1]])
+            has_hyphen_cut = any(
+                str(h).rstrip().endswith("-")
+                for h in (columns[pct_cols[0]].get("header_path") or [])[:-1]
+            )
+            is_terminal_age = bool(
+                re.search(
+                    r"^(?:above|over)\s+\d+(?:\s+years?(?:\s+of\s+age)?)?$|and\s+upwards|\b60\+\b|\btotal\b|\bunknown\b",
+                    last_leaf,
+                )
+            )
+            if has_hyphen_cut or not is_terminal_age:
                 continue
+        if is_recto_half and pct_cols[0] == 0:
+            first_leaf = _leaf_header(columns[pct_cols[0]])
+            if not re.search(r"(?:not\s+exceeding|under\s+1|up\s+to\s+1|below\s+1)", first_leaf):
+                continue
+        for pos, p_cells in parsed_by_pos.items():
+            r = rows[pos]
+            r_idx = row_idx_by_pos[pos]
             grp = [p_cells[c] for c in pct_cols]
             if any(pc.is_illegible for pc in grp):
                 checks.append(
@@ -302,7 +1830,7 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0
                         rule="horizontal_pct_100",
                         status="skipped_illegible",
                         row_index=r_idx,
-                        row_label=r.get("row_label", ""),
+                        row_label=str(r.get("row_label") or ""),
                         col_indices=pct_cols,
                     )
                 )
@@ -318,7 +1846,7 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0
                     rule="horizontal_pct_100",
                     status="pass" if abs(diff) <= pct_tol else "fail",
                     row_index=r_idx,
-                    row_label=r.get("row_label", ""),
+                    row_label=str(r.get("row_label") or ""),
                     col_indices=pct_cols,
                     computed=round(comp, 4),
                     printed=100.0,
@@ -326,107 +1854,17 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0
                 )
             )
 
-    # 4. Vertical group-subtotal checks (consecutive data rows summing into each subtotal row)
-    subtotal_rows = [r for r in rows if r.get("row_type") == "subtotal"]
-    if subtotal_rows:
-        for c_idx in range(n_cols):
-            running = 0.0
-            has_data = False
-            has_bad = False
-            for r in rows:
-                r_type = r.get("row_type")
-                if r_type == "section_header":
-                    continue
-                r_idx = int(r.get("row_index", -1))
-                p_cells = parsed_grid.get(r_idx)
-                if not p_cells or len(p_cells) != n_cols:
-                    continue
-                pc = p_cells[c_idx]
-                if r_type == "data":
-                    has_data = True
-                    if pc.is_illegible or pc.value is None:
-                        has_bad = True
-                    else:
-                        running += pc.value
-                elif r_type == "subtotal":
-                    if has_data:
-                        if has_bad or pc.is_illegible:
-                            checks.append(
-                                CheckResult(
-                                    rule="vertical_group_subtotal",
-                                    status="skipped_illegible",
-                                    row_index=r_idx,
-                                    row_label=r.get("row_label", ""),
-                                    col_indices=[c_idx],
-                                )
-                            )
-                        elif pc.value is not None:
-                            diff = running - pc.value
-                            checks.append(
-                                CheckResult(
-                                    rule="vertical_group_subtotal",
-                                    status="pass" if abs(diff) <= tol else "fail",
-                                    row_index=r_idx,
-                                    row_label=r.get("row_label", ""),
-                                    col_indices=[c_idx],
-                                    computed=running,
-                                    printed=pc.value,
-                                    diff=diff,
-                                )
-                            )
-                    running = 0.0
-                    has_data = False
-                    has_bad = False
-
-    # 5. Vertical column sums against bottom total/grand_total row (exclude any row whose label
-    #    explicitly says 'total' from data_rows so misclassified subtotals are never double-counted)
-    data_rows = [
-        r
-        for r in rows
-        if r.get("row_type") == "data"
-        and "total" not in str(r.get("row_label") or "").lower()
-        and len(parsed_grid.get(int(r.get("row_index", -1)), [])) == n_cols
-    ]
-    total_rows = [
-        r
-        for r in rows
-        if r.get("row_type") in ("total", "grand_total")
-        and len(parsed_grid.get(int(r.get("row_index", -1)), [])) == n_cols
-    ]
-
-    if data_rows and total_rows and not subtotal_rows:
-        tot = total_rows[-1]
-        tot_idx = int(tot.get("row_index", -1))
-        for c_idx in range(n_cols):
-            col_cells = [parsed_grid[int(r["row_index"])][c_idx] for r in data_rows]
-            tot_cell = parsed_grid[tot_idx][c_idx]
-            if tot_cell.is_illegible or any(pc.is_illegible for pc in col_cells):
-                checks.append(
-                    CheckResult(
-                        rule="vertical_col_sum",
-                        status="skipped_illegible",
-                        row_index=tot_idx,
-                        row_label=tot.get("row_label", ""),
-                        col_indices=[c_idx],
-                    )
-                )
-                continue
-            if tot_cell.value is None or any(pc.value is None for pc in col_cells):
-                continue
-            comp = sum(pc.value for pc in col_cells)  # type: ignore[misc]
-            diff = comp - tot_cell.value
-            checks.append(
-                CheckResult(
-                    rule="vertical_col_sum",
-                    status="pass" if abs(diff) <= tol else "fail",
-                    row_index=tot_idx,
-                    row_label=tot.get("row_label", ""),
-                    col_indices=[c_idx],
-                    computed=comp,
-                    printed=tot_cell.value,
-                    diff=diff,
-                )
-            )
+    # 4 & 5. Vertical checks (entity triples, sex-stratified totals, group subtotals, grand totals)
+    _run_vertical_checks(
+        checks=checks,
+        rows=rows,
+        row_idx_by_pos=row_idx_by_pos,
+        parsed_by_pos=parsed_by_pos,
+        columns=columns,
+        skip_col=skip_col,
+        is_currency_col=is_currency_col,
+        tol=tol,
+    )
 
     return ReconciliationReport(
         n_columns=n_cols,
@@ -434,4 +1872,420 @@ def reconcile_table(table: dict[str, Any], tol: float = 1e-6, pct_tol: float = 0
         width_mismatches=width_mismatches,
         illegible_cells=illegible_cells,
         checks=checks,
+        printed_col_continuity=col_continuity,
     )
+
+
+def _norm_religion(text: str) -> str:
+    s = _norm_hdr_token(text)
+    if s in ("hindoos", "hindus", "hindoo", "hindu"):
+        return "hindus"
+    if s in ("mahomedans", "mahommedans", "muhammadans", "muslims", "mussulmans"):
+        return "mahomedans"
+    if s in ("buddhists", "buddhist", "jains", "buddhists and jains"):
+        return "buddhists"
+    if s in ("christians", "christian"):
+        return "christians"
+    if s in ("others", "other"):
+        return "others"
+    if _is_total_top_token(s):
+        return "all_religions"
+    return s
+
+
+def _norm_age_bucket(text: str) -> str:
+    s = _norm_hdr_token(text)
+    m_rng = _AGE_RANGE_RE.search(s)
+    if m_rng:
+        return f"({int(m_rng.group(1))},{int(m_rng.group(2))}]"
+    m_up = _AGE_UPPER_RE.search(s)
+    if m_up:
+        return f"(0,{int(m_up.group(1))}]"
+    m_lo = _AGE_LOWER_RE.search(s)
+    if m_lo:
+        return f"({int(m_lo.group(1))},+inf)"
+    return s
+
+
+def _extract_geo_and_sex(row: dict[str, Any]) -> tuple[str, str | None]:
+    raw_lbl = _strip_label_dots(str(row.get("row_label") or ""))
+    gp = row.get("group_path") or []
+    gp_last = _strip_label_dots(str(gp[-1])) if gp else ""
+    if _is_pure_sex_label(row, "male"):
+        return _norm_geo(gp_last), "males"
+    if _is_pure_sex_label(row, "female"):
+        return _norm_geo(gp_last), "females"
+    if _is_total_label(row):
+        return _norm_geo(gp_last), "total"
+    # Combined label like '1. Kurveer .. Males ..' or 'Total.. Males ..'
+    m_sex = re.search(r"\b(males?|females?)\b", raw_lbl, re.IGNORECASE)
+    if m_sex:
+        sex_tok = "males" if m_sex.group(1).lower().startswith("male") else "females"
+        geo_part = raw_lbl[: m_sex.start()].strip()
+        geo_norm = _norm_geo(geo_part) or _norm_geo(gp_last)
+        return geo_norm, sex_tok
+    return _norm_geo(raw_lbl or gp_last), None
+
+
+def _table_label(tbl: dict[str, Any], fallback_idx: int) -> str:
+    tid = tbl.get("table_id")
+    if tid:
+        return str(tid)
+    scans = tbl.get("source_scan_pages") or []
+    if scans:
+        return f"scan_n{int(scans[0]):04d}"
+    pp = tbl.get("printed_page_number")
+    if pp:
+        return f"p_{pp}"
+    return f"table_{fallback_idx}"
+
+
+def _classify_cross_table(cols: list[dict[str, Any]]) -> str | None:
+    if not cols:
+        return None
+    joined = " | ".join(" > ".join(str(h) for h in (c.get("header_path") or [])) for c in cols).lower()
+    has_pct = "percent" in joined or "per cent" in joined or "%" in joined
+    has_lit = "read and write" in joined or "under instruction" in joined
+    has_age = "year" in joined or "exceeding" in joined
+    if not has_age:
+        return None
+    if has_lit:
+        return "lit_pct" if has_pct else "lit_count"
+    if has_pct:
+        return "age_pct"
+    if any(len(c.get("header_path") or []) == 2 for c in cols):
+        return "age_count"
+    return None
+
+
+def _match_geo(target_geo: str, candidate_geos: set[str]) -> str | None:
+    if not target_geo:
+        return None
+    if target_geo in candidate_geos:
+        return target_geo
+    best_cand: str | None = None
+    best_score = 0.0
+    for cand in candidate_geos:
+        score = SequenceMatcher(None, target_geo, cand).ratio()
+        if score >= 0.85 and score > best_score:
+            best_score = score
+            best_cand = cand
+    return best_cand
+
+
+def reconcile_cross_tables(
+    tables: list[dict[str, Any]],
+    pct_tol: float = 0.05,
+) -> list[dict[str, Any]]:
+    """Verify II.A <-> II.B age percentages and III.A <-> III.B literacy percentages across tables."""
+    unwrapped = [
+        t.get("extraction") if isinstance(t.get("extraction"), dict) else t for t in tables
+    ]
+
+    # Indexes:
+    # age_count[(geo, sex, rel)][age_bucket] = (ParsedCell, table_label)
+    age_count: dict[tuple[str, str, str], dict[str, tuple[ParsedCell, str, int]]] = {}
+    age_pct: dict[tuple[str, str, str], list[tuple[str, ParsedCell, str]]] = {}
+
+    # lit_count[(geo, sex, rel, age)] = {"persons": (ParsedCell, lbl), "literate": (ParsedCell, lbl)}
+    lit_count: dict[tuple[str, str, str, str], dict[str, tuple[ParsedCell, str]]] = {}
+    lit_pct: list[tuple[str, str, str, str, ParsedCell, str]] = []
+
+    for t_idx, tbl in enumerate(unwrapped):
+        cols = tbl.get("columns") or []
+        rows = tbl.get("rows") or []
+        kind = _classify_cross_table(cols)
+        if kind is None:
+            continue
+        t_lbl = _table_label(tbl, t_idx)
+
+        for r in rows:
+            if r.get("row_type") == "section_header":
+                continue
+            cells = r.get("cells") or []
+            if len(cells) != len(cols):
+                continue
+            geo, sex = _extract_geo_and_sex(r)
+            if not geo:
+                continue
+
+            if kind == "age_count" and sex:
+                for ci, col in enumerate(cols):
+                    hp = col.get("header_path") or []
+                    if len(hp) < 2:
+                        continue
+                    rel = _norm_religion(hp[0])
+                    age = _norm_age_bucket(hp[-1])
+                    pc = parse_census_number(str(cells[ci]))
+                    age_count.setdefault((geo, sex, rel), {})[age] = (pc, t_lbl, ci)
+
+            elif kind == "age_pct" and sex:
+                for ci, col in enumerate(cols):
+                    hp = col.get("header_path") or []
+                    if len(hp) < 2:
+                        continue
+                    rel = _norm_religion(hp[0])
+                    age = _norm_age_bucket(hp[-1])
+                    pc = parse_census_number(str(cells[ci]))
+                    age_pct.setdefault((geo, sex, rel), []).append((age, pc, t_lbl))
+
+            elif kind == "lit_count" and sex:
+                for ci, col in enumerate(cols):
+                    hp = col.get("header_path") or []
+                    if len(hp) != 3:
+                        continue
+                    rel = _norm_religion(hp[0])
+                    age = _norm_age_bucket(hp[1])
+                    metric = _canonical_leaf_metric(hp[2])
+                    if metric not in ("num_persons", "num_literate"):
+                        continue
+                    pc = parse_census_number(str(cells[ci]))
+                    slot = lit_count.setdefault((geo, sex, rel, age), {})
+                    slot["persons" if metric == "num_persons" else "literate"] = (pc, t_lbl)
+
+            elif kind == "lit_pct":
+                for ci, col in enumerate(cols):
+                    hp = col.get("header_path") or []
+                    if len(hp) < 4:
+                        continue
+                    rel = _norm_religion(hp[0])
+                    col_sex = _norm_hdr_token(hp[-2])
+                    if col_sex in ("male", "males"):
+                        col_sex = "males"
+                    elif col_sex in ("female", "females"):
+                        col_sex = "females"
+                    else:
+                        continue
+                    age = _norm_age_bucket(hp[-1])
+                    pc = parse_census_number(str(cells[ci]))
+                    lit_pct.append((geo, col_sex, rel, age, pc, t_lbl))
+
+    results: list[dict[str, Any]] = []
+
+    # 1. Verify II.A <-> II.B
+    count_geos_by_sr: dict[tuple[str, str], set[str]] = {}
+    for g, sx, rl in age_count:
+        count_geos_by_sr.setdefault((sx, rl), set()).add(g)
+
+    for (geo, sex, rel), pct_entries in age_pct.items():
+        matched_geo = _match_geo(geo, count_geos_by_sr.get((sex, rel), set()))
+        if matched_geo is None:
+            continue
+        cnt_map = age_count[(matched_geo, sex, rel)]
+        if len(cnt_map) < 4:
+            continue
+
+        # Order count buckets by column index in case an OCR typo altered one age label
+        ordered_cnt = sorted(cnt_map.items(), key=lambda kv: kv[1][2])
+        cnt_cells = [v[0] for _, v in ordered_cnt]
+        cnt_tbl = ordered_cnt[0][1][1]
+        pct_tbl = pct_entries[0][2]
+
+        if any(pc.is_illegible for pc in cnt_cells) or any(p.is_illegible for _, p, _ in pct_entries):
+            results.append(
+                {
+                    "rule": "cross_table_age_pct",
+                    "status": "skipped_illegible",
+                    "geography": geo,
+                    "sex": sex,
+                    "religion": rel,
+                    "age_bucket": "*",
+                    "count_table": cnt_tbl,
+                    "pct_table": pct_tbl,
+                    "computed": None,
+                    "printed": None,
+                    "diff": None,
+                    "details": "Illegible cell in II.A/II.B series.",
+                }
+            )
+            continue
+        if any(pc.value is None for pc in cnt_cells):
+            continue
+        denom = sum(pc.value for pc in cnt_cells)  # type: ignore[misc]
+        for pos, (age, pc_pct, _) in enumerate(pct_entries):
+            if pc_pct.value is None:
+                continue
+            if age in cnt_map:
+                cnt_cell = cnt_map[age][0]
+            elif len(pct_entries) == len(ordered_cnt):
+                cnt_cell = ordered_cnt[pos][1][0]
+            else:
+                continue
+            if denom == 0.0:
+                if abs(pc_pct.value) <= pct_tol:
+                    continue
+                results.append(
+                    {
+                        "rule": "cross_table_age_pct",
+                        "status": "fail",
+                        "geography": geo,
+                        "sex": sex,
+                        "religion": rel,
+                        "age_bucket": age,
+                        "count_table": cnt_tbl,
+                        "pct_table": pct_tbl,
+                        "computed": 0.0,
+                        "printed": round(pc_pct.value, 4),
+                        "diff": round(-pc_pct.value, 4),
+                        "details": "Zero count population with non-zero printed percentage.",
+                    }
+                )
+                continue
+            comp_pct = (cnt_cell.value / denom) * 100.0  # type: ignore[operator]
+            diff = comp_pct - pc_pct.value
+            results.append(
+                {
+                    "rule": "cross_table_age_pct",
+                    "status": "pass" if abs(diff) <= pct_tol else "fail",
+                    "geography": geo,
+                    "sex": sex,
+                    "religion": rel,
+                    "age_bucket": age,
+                    "count_table": cnt_tbl,
+                    "pct_table": pct_tbl,
+                    "computed": round(comp_pct, 4),
+                    "printed": round(pc_pct.value, 4),
+                    "diff": round(diff, 4),
+                    "details": "",
+                }
+            )
+
+    # 2. Verify III.A <-> III.B
+    lit_geos_by_sra: dict[tuple[str, str, str], set[str]] = {}
+    lit_geos_by_sa: dict[tuple[str, str], set[str]] = {}
+    for g, sx, rl, ag in lit_count:
+        lit_geos_by_sra.setdefault((sx, rl, ag), set()).add(g)
+        lit_geos_by_sa.setdefault((sx, ag), set()).add(g)
+
+    for geo, sex, rel, age, pc_pct, pct_tbl in lit_pct:
+        if pc_pct.is_illegible:
+            results.append(
+                {
+                    "rule": "cross_table_literacy_pct",
+                    "status": "skipped_illegible",
+                    "geography": geo,
+                    "sex": sex,
+                    "religion": rel,
+                    "age_bucket": age,
+                    "count_table": "",
+                    "pct_table": pct_tbl,
+                    "computed": None,
+                    "printed": None,
+                    "diff": None,
+                    "details": "Illegible cell in III.B.",
+                }
+            )
+            continue
+        if pc_pct.value is None:
+            continue
+
+        if rel == "all_religions":
+            matched_geo = _match_geo(geo, lit_geos_by_sa.get((sex, age), set()))
+            if matched_geo is None:
+                continue
+            rel_slots = [
+                (rl, lit_count[(matched_geo, sex, rl, age)])
+                for g2, sx2, rl, ag2 in list(lit_count)
+                if g2 == matched_geo and sx2 == sex and ag2 == age and rl != "all_religions"
+            ]
+            if len(rel_slots) < 2:
+                continue
+            if not all("persons" in sl and "literate" in sl for _, sl in rel_slots):
+                continue
+            p_cells = [sl["persons"][0] for _, sl in rel_slots]
+            l_cells = [sl["literate"][0] for _, sl in rel_slots]
+            cnt_tbl = rel_slots[0][1]["persons"][1]
+            if any(x.is_illegible for x in (*p_cells, *l_cells)):
+                results.append(
+                    {
+                        "rule": "cross_table_literacy_pct",
+                        "status": "skipped_illegible",
+                        "geography": geo,
+                        "sex": sex,
+                        "religion": rel,
+                        "age_bucket": age,
+                        "count_table": cnt_tbl,
+                        "pct_table": pct_tbl,
+                        "computed": None,
+                        "printed": None,
+                        "diff": None,
+                        "details": "Illegible cell in III.A aggregate.",
+                    }
+                )
+                continue
+            if any(x.value is None for x in (*p_cells, *l_cells)):
+                continue
+            persons = sum(x.value for x in p_cells)  # type: ignore[misc]
+            literate = sum(x.value for x in l_cells)  # type: ignore[misc]
+        else:
+            matched_geo = _match_geo(geo, lit_geos_by_sra.get((sex, rel, age), set()))
+            if matched_geo is None:
+                continue
+            slot = lit_count[(matched_geo, sex, rel, age)]
+            if "persons" not in slot or "literate" not in slot:
+                continue
+            pc_p, cnt_tbl = slot["persons"]
+            pc_l, _ = slot["literate"]
+            if pc_p.is_illegible or pc_l.is_illegible:
+                results.append(
+                    {
+                        "rule": "cross_table_literacy_pct",
+                        "status": "skipped_illegible",
+                        "geography": geo,
+                        "sex": sex,
+                        "religion": rel,
+                        "age_bucket": age,
+                        "count_table": cnt_tbl,
+                        "pct_table": pct_tbl,
+                        "computed": None,
+                        "printed": None,
+                        "diff": None,
+                        "details": "Illegible cell in III.A.",
+                    }
+                )
+                continue
+            if pc_p.value is None or pc_l.value is None:
+                continue
+            persons, literate = pc_p.value, pc_l.value
+
+        if persons == 0.0:
+            if abs(pc_pct.value) <= pct_tol:
+                continue
+            results.append(
+                {
+                    "rule": "cross_table_literacy_pct",
+                    "status": "fail",
+                    "geography": geo,
+                    "sex": sex,
+                    "religion": rel,
+                    "age_bucket": age,
+                    "count_table": cnt_tbl,
+                    "pct_table": pct_tbl,
+                    "computed": 0.0,
+                    "printed": round(pc_pct.value, 4),
+                    "diff": round(-pc_pct.value, 4),
+                    "details": "Zero denominator population with non-zero literacy percentage.",
+                }
+            )
+            continue
+
+        comp_pct = (literate / persons) * 100.0
+        diff = comp_pct - pc_pct.value
+        results.append(
+            {
+                "rule": "cross_table_literacy_pct",
+                "status": "pass" if abs(diff) <= pct_tol else "fail",
+                "geography": geo,
+                "sex": sex,
+                "religion": rel,
+                "age_bucket": age,
+                "count_table": cnt_tbl,
+                "pct_table": pct_tbl,
+                "computed": round(comp_pct, 4),
+                "printed": round(pc_pct.value, 4),
+                "diff": round(diff, 4),
+                "details": "",
+            }
+        )
+
+    return results

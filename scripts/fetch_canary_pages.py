@@ -79,7 +79,6 @@ def main() -> None:
             ia_id = t["ia_id"]
             meta = fetch_meta(client, ia_id)
             md = meta.get("metadata", {})
-            files = meta.get("files", [])
             img_count = int(md.get("imagecount") or 0)
             if img_count == 0:
                 # Fallback: check scandata or pdf page count if available

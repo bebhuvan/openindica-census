@@ -6,6 +6,7 @@
     "printed_page_number",
     "table_title",
     "is_facing_spread_half",
+    "prose_text",
     "columns",
     "rows",
     "footnotes"
@@ -32,6 +33,9 @@
     "is_facing_spread_half": {
       "type": "string",
       "enum": ["none", "verso_left", "recto_right"]
+    },
+    "prose_text": {
+      "type": "string"
     },
     "columns": {
       "type": "array",
