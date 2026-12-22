@@ -17,8 +17,12 @@ CURRENCY_HEADER_RE = re.compile(
     r"|rs\.?\s*a\.?\s*p\.?",
     re.IGNORECASE,
 )
+AREA_AGA_HEADER_RE = re.compile(
+    r"\ba\.?\s*g\.?\s*a\.?\b|\bacres?\b.*?\bgunthas?\b",
+    re.IGNORECASE,
+)
 NON_ADDITIVE_HEADER_RE = re.compile(
-    r"%|\b(?:percent(?:age|s)?|per\s+cent|rate|rates|ratio|ratios|average|averages|mean|"
+    r"%|\b(?:percent(?:ages?|s)?|per\s+cent|rate|rates|ratio|ratios|average|averages|mean|"
     r"density|proportion|proportions|per\s+head|per\s+sq(?:uare)?|"
     r"per\s+(?:100|1,?000|mille))\b",
     re.IGNORECASE,
@@ -26,6 +30,10 @@ NON_ADDITIVE_HEADER_RE = re.compile(
 
 RS_A_P_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})\s+(\d{1,2})$", re.IGNORECASE)
 RS_A_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})$", re.IGNORECASE)
+A_G_A_RE = re.compile(r"^(-?\d[\d,]*)\s+(\d{1,2})\s+(\d{1,2})$")
+_PCT_SECTION_RE = re.compile(r"%|\b(?:percent(?:ages?|s)?|per\s+cent)\b", re.IGNORECASE)
+_NEW_TABLE_SECTION_RE = re.compile(r"^\s*(?:no\.?\s+[ivx\d]+|table|statement|form)\b", re.IGNORECASE)
+_DECIMAL_VAL_RE = re.compile(r"\d+[·.]\d+")
 UNSEXED_COLON_RE = re.compile(r"^\[unsexed\s*:\s*(.+?)\]$", re.IGNORECASE)
 UNSEXED_TAG_RE = re.compile(r"\[unsexed\]", re.IGNORECASE)
 SPANNED_TAG_RE = re.compile(r"^\[(?:spanned|straddled)(?:\s*:[^\]]*)?\]$", re.IGNORECASE)
@@ -196,8 +204,18 @@ def _strip_footnote(text: str) -> tuple[str, str | None]:
     return text[: m_fn.start()].strip(), m_fn.group(1)
 
 
+def is_area_aga_column(col: dict[str, Any]) -> bool:
+    """Return True if column headers or unit metadata indicate Bombay A. G. A. (Acres, Gunthas, Annas)."""
+    hdr = " > ".join(str(h) for h in (col.get("header_path") or []))
+    unit = str(col.get("unit") or "")
+    combined = f"{hdr} {unit}".strip()
+    return bool(AREA_AGA_HEADER_RE.search(combined))
+
+
 def is_currency_column(col: dict[str, Any]) -> bool:
     """Return True if column headers or unit metadata indicate Rs. a. p. currency values."""
+    if is_area_aga_column(col):
+        return False
     hdr = " > ".join(str(h) for h in (col.get("header_path") or []))
     unit = str(col.get("unit") or "")
     combined = f"{hdr} {unit}".strip()
@@ -210,8 +228,12 @@ def is_non_additive_column(col: dict[str, Any]) -> bool:
     return bool(NON_ADDITIVE_HEADER_RE.search(hdr))
 
 
-def parse_census_number(raw: str, is_currency: bool | None = None) -> ParsedCell:
-    """Parse a historical Census cell handling Rs.a.p., straddled tags, nil leaders, and [illegible]."""
+def parse_census_number(
+    raw: str,
+    is_currency: bool | None = None,
+    is_area_aga: bool = False,
+) -> ParsedCell:
+    """Parse a historical Census cell handling Rs.a.p., A.G.A., straddled tags, nil leaders, and [illegible]."""
     s = str(raw).strip()
     if not s:
         return ParsedCell(raw=raw, value=0.0, is_nil=True)
@@ -243,7 +265,9 @@ def parse_census_number(raw: str, is_currency: bool | None = None) -> ParsedCell
                 footnote_marker=fn_marker,
                 is_straddled=True,
             )
-        parsed_inner = parse_census_number(inner, is_currency=is_currency)
+        parsed_inner = parse_census_number(
+            inner, is_currency=is_currency, is_area_aga=is_area_aga
+        )
         combined_fn = (
             f"{parsed_inner.footnote_marker or ''}{fn_marker or ''}" or None
         )
@@ -263,7 +287,23 @@ def parse_census_number(raw: str, is_currency: bool | None = None) -> ParsedCell
 
     s_clean = s_no_fn.replace("·", ".").replace("−", "-").strip()
 
-    if is_currency is not False:
+    if is_area_aga:
+        m_aga = A_G_A_RE.match(s_clean)
+        if m_aga:
+            acres_str, g_str, a_str = m_aga.group(1), m_aga.group(2), m_aga.group(3)
+            gunthas, annas = int(g_str), int(a_str)
+            if 0 <= gunthas < 40 and 0 <= annas < 16:
+                acres = int(acres_str.replace(",", ""))
+                sign = -1 if acres_str.startswith("-") else 1
+                val = round(sign * (abs(acres) + gunthas / 40.0 + annas / 640.0), 6)
+                return ParsedCell(
+                    raw=raw,
+                    value=val,
+                    footnote_marker=fn_marker,
+                    currency_unit="A.G.A.",
+                )
+
+    if not is_area_aga and is_currency is not False:
         m_rap = RS_A_P_RE.match(s_clean)
         if m_rap:
             rupees_str, a_str, p_str = m_rap.group(1), m_rap.group(2), m_rap.group(3)
@@ -928,7 +968,7 @@ def _looks_like_half_table(table: dict[str, Any], columns: list[dict[str, Any]])
 def _col_tol(base_tol: float, is_currency_flags: list[bool], cols: list[int], cells: list[ParsedCell]) -> float:
     if any(is_currency_flags[c] for c in cols if c < len(is_currency_flags)):
         return max(base_tol, 1e-4)
-    if any(pc.currency_unit == "Rs.a.p." for pc in cells):
+    if any(pc.currency_unit in ("Rs.a.p.", "A.G.A.") for pc in cells):
         return max(base_tol, 1e-4)
     return base_tol
 
@@ -1373,14 +1413,18 @@ def _run_vertical_checks(
     skip_col: list[bool],
     is_currency_col: list[bool],
     tol: float,
+    pct_row_positions: set[int] | None = None,
 ) -> None:
     """Execute all vertical reconciliation rules (top-down, entity triples, sex-stratified, group/grand totals)."""
     _run_approx_sexual_checks(
         checks, rows, row_idx_by_pos, parsed_by_pos, columns, skip_col, tol
     )
 
+    pct_skip = pct_row_positions or set()
     non_sec_positions = [
-        pos for pos in range(len(rows)) if pos in parsed_by_pos and not _is_approx_sexual_row(rows[pos])
+        pos
+        for pos in range(len(rows))
+        if pos in parsed_by_pos and pos not in pct_skip and not _is_approx_sexual_row(rows[pos])
     ]
     if not non_sec_positions:
         return
@@ -1639,7 +1683,9 @@ def reconcile_table(
     rows = table.get("rows") or []
     n_cols = len(columns)
 
+    is_area_aga_col = [is_area_aga_column(col) for col in columns]
     is_currency_col = [is_currency_column(col) for col in columns]
+    is_fractional_col = [is_currency_col[i] or is_area_aga_col[i] for i in range(n_cols)]
     skip_col = [is_non_additive_column(col) for col in columns]
     col_continuity = check_printed_col_continuity(columns)
 
@@ -1647,18 +1693,28 @@ def reconcile_table(
     illegible_cells: list[tuple[int, int, str]] = []
     parsed_by_pos: dict[int, list[ParsedCell]] = {}
     row_idx_by_pos: dict[int, int] = {}
+    pct_row_positions: set[int] = set()
+    in_pct_section = False
+    is_pure_count_schema = not any(is_fractional_col) and not any(skip_col)
 
     for pos, r in enumerate(rows):
         r_idx = int(r.get("row_index", pos))
         row_idx_by_pos[pos] = r_idx
         if r.get("row_type") == "section_header":
+            sec_text = f"{r.get('row_label') or ''} {' '.join(str(g) for g in (r.get('group_path') or []))}"
+            if _PCT_SECTION_RE.search(sec_text):
+                in_pct_section = True
+            elif _NEW_TABLE_SECTION_RE.match(sec_text):
+                in_pct_section = False
             continue
         cells = r.get("cells") or []
         if len(cells) != n_cols:
             width_mismatches.append(r_idx)
             continue
         p_cells = [
-            parse_census_number(str(c), is_currency=is_currency_col[ci])
+            parse_census_number(
+                str(c), is_currency=is_currency_col[ci], is_area_aga=is_area_aga_col[ci]
+            )
             for ci, c in enumerate(cells)
         ]
         parsed_by_pos[pos] = p_cells
@@ -1666,11 +1722,23 @@ def reconcile_table(
             if pc.is_illegible:
                 illegible_cells.append((r_idx, c_idx, pc.raw))
 
+        row_meta_text = f"{r.get('row_label') or ''} {' '.join(str(g) for g in (r.get('group_path') or []))}"
+        if in_pct_section or _PCT_SECTION_RE.search(row_meta_text):
+            pct_row_positions.add(pos)
+        elif is_pure_count_schema:
+            non_nil_raws = [pc.raw for pc in p_cells if not pc.is_nil and not pc.is_illegible and pc.value is not None]
+            if len(non_nil_raws) >= 4:
+                dec_cnt = sum(1 for raw in non_nil_raws if _DECIMAL_VAL_RE.search(raw))
+                if dec_cnt / len(non_nil_raws) >= 0.60:
+                    pct_row_positions.add(pos)
+
     checks: list[CheckResult] = []
 
     # 1. Horizontal Males + Females == Total
     for m_i, f_i, t_i in detect_mf_total_triples(columns):
         for pos, p_cells in parsed_by_pos.items():
+            if pos in pct_row_positions:
+                continue
             r = rows[pos]
             r_idx = row_idx_by_pos[pos]
             pm, pf, pt = p_cells[m_i], p_cells[f_i], p_cells[t_i]
@@ -1695,7 +1763,7 @@ def reconcile_table(
                 continue
             if pt.value is None:
                 continue
-            ctol = _col_tol(tol, is_currency_col, [m_i, f_i, t_i], [pm, pf, pt])
+            ctol = _col_tol(tol, is_fractional_col, [m_i, f_i, t_i], [pm, pf, pt])
             diff = comp - pt.value
             checks.append(
                 CheckResult(
@@ -1723,6 +1791,8 @@ def reconcile_table(
 
     for tot_i, part_indices in split_groups:
         for pos, p_cells in parsed_by_pos.items():
+            if pos in pct_row_positions:
+                continue
             r = rows[pos]
             r_idx = row_idx_by_pos[pos]
             pt = p_cells[tot_i]
@@ -1741,7 +1811,7 @@ def reconcile_table(
             if pt.value is None or any(p.value is None for p in p_parts):
                 continue
             comp = sum(p.value for p in p_parts)  # type: ignore[misc]
-            ctol = _col_tol(tol, is_currency_col, [tot_i, *part_indices], [pt, *p_parts])
+            ctol = _col_tol(tol, is_fractional_col, [tot_i, *part_indices], [pt, *p_parts])
             diff = comp - pt.value
             checks.append(
                 CheckResult(
@@ -1760,6 +1830,8 @@ def reconcile_table(
     if not _looks_like_half_table(table, columns):
         for tot_i, part_indices in detect_cross_religion_groups(columns):
             for pos, p_cells in parsed_by_pos.items():
+                if pos in pct_row_positions:
+                    continue
                 r = rows[pos]
                 r_idx = row_idx_by_pos[pos]
                 pt = p_cells[tot_i]
@@ -1778,7 +1850,7 @@ def reconcile_table(
                 if pt.value is None or any(p.value is None for p in p_parts):
                     continue
                 comp = sum(p.value for p in p_parts)  # type: ignore[misc]
-                ctol = _col_tol(tol, is_currency_col, [tot_i, *part_indices], [pt, *p_parts])
+                ctol = _col_tol(tol, is_fractional_col, [tot_i, *part_indices], [pt, *p_parts])
                 diff = comp - pt.value
                 checks.append(
                     CheckResult(
@@ -1862,8 +1934,9 @@ def reconcile_table(
         parsed_by_pos=parsed_by_pos,
         columns=columns,
         skip_col=skip_col,
-        is_currency_col=is_currency_col,
+        is_currency_col=is_fractional_col,
         tol=tol,
+        pct_row_positions=pct_row_positions,
     )
 
     return ReconciliationReport(

@@ -908,3 +908,81 @@ def test_errata_col_sig_and_disk_cache_roundtrip(tmp_path: Path) -> None:
     assert _clean_geo_text("Dharwar ........ { Females") == "Dharwar"
     assert _clean_geo_text("DECCAN—(continued)") == "DECCAN"
 
+
+def test_parse_and_reconcile_area_aga() -> None:
+    # 1 Acre = 40 Gunthas, 1 Guntha = 16 Annas
+    pc = parse_census_number("485,873 15 8", is_area_aga=True)
+    assert pc.currency_unit == "A.G.A."
+    assert pc.value is not None
+    assert abs(pc.value - (485873 + 15 / 40.0 + 8 / 640.0)) < 1e-6
+
+    table = {
+        "columns": [
+            {"col_index": 0, "printed_col_num": "1", "header_path": ["Total Area in Square Acres.", "A. G. A."]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Talooka A", "cells": ["100 25 10"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "Talooka B", "cells": ["50 20 6"]},
+            # 100+50 = 150 A; 25+20 = 45 G (+1 from 10+6=16 A) = 46 G = 1 A 6 G 0 A -> 151 6 0
+            {"row_index": 2, "row_type": "total", "group_path": [], "row_label": "Total", "cells": ["151 6 0"]},
+        ],
+    }
+    rep = reconcile_table(table)
+    assert rep.passed == 1
+    assert rep.failed == 0
+
+
+def test_reconcile_stacked_counts_and_percentages() -> None:
+    table = {
+        "columns": [
+            {"col_index": 0, "printed_col_num": "1", "header_path": ["Hindoos", "Males"]},
+            {"col_index": 1, "printed_col_num": "2", "header_path": ["Hindoos", "Females"]},
+            {"col_index": 2, "printed_col_num": "3", "header_path": ["Hindoos", "Total"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["No. II. A"], "row_label": "Mhow", "cells": ["100", "80", "180"]},
+            {"row_index": 1, "row_type": "section_header", "group_path": ["No. II. B.—PERCENTAGES"], "row_label": "No. II. B.—PERCENTAGES", "cells": []},
+            # Percentage rows do NOT satisfy Males% + Females% == Total%
+            {"row_index": 2, "row_type": "data", "group_path": ["No. II. B.—PERCENTAGES"], "row_label": "Mhow", "cells": ["3·45", "13·94", "13·68"]},
+            {"row_index": 3, "row_type": "total", "group_path": ["No. II. B.—PERCENTAGES"], "row_label": "Total", "cells": ["4·10", "12·80", "13·10"]},
+        ],
+    }
+    rep = reconcile_table(table)
+    assert rep.passed == 1
+    assert rep.failed == 0
+
+
+def test_can_pair_facing_spread_multi_spread_recto_tagged() -> None:
+    verso_spread2 = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "24",
+        "table_title": "No. II. A.—General Statement",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "29", "header_path": ["Christians", "Under 1"]},
+            {"col_index": 1, "printed_col_num": "41", "header_path": ["Christians", "Above 60"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Kurveer", "cells": ["1", "2"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "Panhala", "cells": ["3", "4"]},
+        ],
+    }
+    recto_spread2 = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "25",
+        "table_title": "of Population according to Age.",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "42", "header_path": ["Others", "Under 1"]},
+            {"col_index": 1, "printed_col_num": "55", "header_path": ["Others", "Above 60"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "", "cells": ["5", "6"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["7", "8"]},
+        ],
+    }
+    assert can_pair_facing_spread(verso_spread2, recto_spread2) is True
+    # Negative test: a real recto (empty labels) must NEVER pair with the next spread's verso (populated labels)
+    assert can_pair_facing_spread(recto_spread2, verso_spread2) is False
+
+

@@ -450,8 +450,7 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
 
     v_half = str(verso.get("is_facing_spread_half") or "none")
     r_half = str(recto.get("is_facing_spread_half") or "none")
-    if v_half == "recto_right" or v_class == "statistical_table_spread_recto":
-        return False
+    v_tagged_recto = v_half == "recto_right" or v_class == "statistical_table_spread_recto"
 
     v_first_col = _first_printed_col_num(verso)
     v_last_col = _last_printed_col_num(verso)
@@ -480,6 +479,20 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
         )
     )
 
+    vp = _parse_int_token(verso.get("printed_page_number"))
+    rp = _parse_int_token(recto.get("printed_page_number"))
+    page_continues = vp is not None and rp is not None and vp % 2 == 0 and rp == vp + 1
+
+    # Multi-spread wide tables (e.g., 55-col No. II.A where spread 2's verso starts at col 29)
+    # often get tagged recto_right on the verso too; allow pairing ONLY when strong structural
+    # verso+recto cues hold (populated verso labels, empty recto labels, and col/page+title continuity).
+    if v_tagged_recto:
+        return (
+            v_nonempty_lbl >= 0.50
+            and r_empty_lbl >= 0.80
+            and (col_continues or (page_continues and title_matches))
+        )
+
     # Reject recto tagged as verso_left UNLESS structural cues prove recto:
     # either ~85%+ empty row_labels facing >=75% populated verso labels, or printed_col_num continuity.
     if r_half == "verso_left" or r_class == "statistical_table_spread_verso":
@@ -507,10 +520,6 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
     )
     if not r_is_recto:
         return False
-
-    vp = _parse_int_token(verso.get("printed_page_number"))
-    rp = _parse_int_token(recto.get("printed_page_number"))
-    page_continues = vp is not None and rp is not None and vp % 2 == 0 and rp == vp + 1
 
     return col_continues or title_matches or page_continues
 

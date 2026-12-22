@@ -45,6 +45,8 @@ from openindica_census.provenance import (
 from openindica_census.reconcile import (
     ReconciliationReport,
     expand_ditto_label,
+    is_area_aga_column,
+    is_currency_column,
     parse_census_number,
 )
 
@@ -430,7 +432,11 @@ def _build_tidy_rows(
             col_idx_val = int(col.get("col_index", c_idx))
             raw_cell = str(cells[c_idx]) if c_idx < len(cells) else ""
             header_path = " > ".join(str(h) for h in (col.get("header_path") or []))
-            pc = parse_census_number(raw_cell)
+            pc = parse_census_number(
+                raw_cell,
+                is_currency=is_currency_column(col),
+                is_area_aga=is_area_aga_column(col),
+            )
             is_straddled = _is_straddled_cell(pc, raw_cell)
             is_spanned = _is_spanned_cell(pc, raw_cell)
             currency_unit = str(getattr(pc, "currency_unit", None) or "")
@@ -1188,7 +1194,11 @@ def _write_volume_excel(
                 col_idx_val = int(col.get("col_index", c_idx))
                 raw_cell = str(raw_cells[c_idx]) if c_idx < len(raw_cells) else ""
                 tr = tidy_lookup.get((r_idx, col_idx_val)) or tidy_lookup.get((r_idx, c_idx))
-                pc = parse_census_number(raw_cell)
+                pc = parse_census_number(
+                    raw_cell,
+                    is_currency=is_currency_column(col),
+                    is_area_aga=is_area_aga_column(col),
+                )
                 excel_col = n_stub + c_idx + 1
                 cell = ws.cell(row=excel_row, column=excel_col)
 
