@@ -37,9 +37,11 @@ from openindica_census.export import export_volume_release
 from openindica_census.ia_client import IAClient, PageScan
 from openindica_census.llm_clients import (
     ExtractionResult,
+    GeminiFlashClient,
     GeminiHeliumClient,
     GeminiHydrogenClient,
     MuseEmberClient,
+    QwenFlashClient,
     QwenMaxClient,
     extract_json_robust,
 )
@@ -320,10 +322,26 @@ def _ensure_highres_scan(
     scans_dir: Path,
     fallback_path: Path,
 ) -> Path:
-    """Lazily fetch `_w3000` scan for dense tiling / gutter recovery; fallback cleanly if offline."""
+    """Lazily fetch or render `_w3000` scan for dense tiling / gutter recovery; fallback cleanly if offline."""
     hi_path = scans_dir / f"n{scan_page:04d}_w3000.jpg"
     if hi_path.is_file():
         return hi_path
+    meta_file = scans_dir.parent / "volume_metadata.json"
+    if meta_file.is_file():
+        try:
+            vmeta = json.loads(meta_file.read_text(encoding="utf-8"))
+            local_pdf = ((vmeta.get("source") or {}).get("local_pdf_path") or "").strip()
+            if local_pdf and Path(local_pdf).is_file():
+                from openindica_census.pdf_client import LocalPDFClient
+
+                pdf_client = LocalPDFClient(Path(local_pdf), doc_id=ia_id)
+                return pdf_client.render_page_image(
+                    scan_page=scan_page,
+                    dest_dir=scans_dir,
+                    width=3000,
+                ).local_path
+        except (OSError, ValueError, RuntimeError):
+            pass
     try:
         with IAClient(timeout=60.0) as ia:
             hi_scan = ia.fetch_highres_page_image(
@@ -916,7 +934,7 @@ def _run_2d_col_row_tiling(
     return coerced_merged, cost
 
 
-VALID_BACKUP_MODELS: tuple[str, ...] = ("helium", "hydrogen", "qwen", "none")
+VALID_BACKUP_MODELS: tuple[str, ...] = ("flash", "qwen-flash", "helium", "hydrogen", "qwen", "none")
 
 
 def _resolve_backup_model(
@@ -1180,7 +1198,7 @@ def _process_single_page(
         if len(best_rep.width_mismatches) > 3:
             escalation_reasons.append(f"width_mismatches={len(best_rep.width_mismatches)}>3")
 
-    if escalation_reasons and resolved_backup in ("helium", "hydrogen"):
+    if escalation_reasons and resolved_backup in ("flash", "helium", "hydrogen"):
         if not os.environ.get("GEMINI_API_KEY"):
             logger.warning(
                 "Skipping Tier-2 %s escalation on n%04d: GEMINI_API_KEY is not set.",
@@ -1189,10 +1207,13 @@ def _process_single_page(
             )
             post_proc.append({"rule": "backup_skipped_missing_key", "backup": resolved_backup})
         else:
-            is_helium = resolved_backup == "helium"
-            tiers_used.append("tier2_gemini_helium" if is_helium else "tier2_gemini_hydrogen")
-            client_cls = GeminiHeliumClient if is_helium else GeminiHydrogenClient
-            raw_tag = "tier2_helium" if is_helium else "tier2_hydrogen"
+            gemini_map = {
+                "flash": ("tier2_gemini_flash", GeminiFlashClient, "tier2_flash"),
+                "helium": ("tier2_gemini_helium", GeminiHeliumClient, "tier2_helium"),
+                "hydrogen": ("tier2_gemini_hydrogen", GeminiHydrogenClient, "tier2_hydrogen"),
+            }
+            tier_tag, client_cls, raw_tag = gemini_map[resolved_backup]
+            tiers_used.append(tier_tag)
             with client_cls(thinking_level="low") as gemini:
                 res_g = gemini.extract_image(
                     image_path=scan.local_path,
@@ -1211,16 +1232,19 @@ def _process_single_page(
                         post_proc.extend(g_pp)
                         active_prov = strict_prov
                         active_result = res_g
-    elif escalation_reasons and resolved_backup == "qwen":
+    elif escalation_reasons and resolved_backup in ("qwen", "qwen-flash"):
         if not os.environ.get("DASHSCOPE_API_KEY"):
             logger.warning(
-                "Skipping Tier-2 qwen escalation on n%04d: DASHSCOPE_API_KEY is not set.",
+                "Skipping Tier-2 %s escalation on n%04d: DASHSCOPE_API_KEY is not set.",
+                resolved_backup,
                 scan.scan_page,
             )
-            post_proc.append({"rule": "backup_skipped_missing_key", "backup": "qwen"})
+            post_proc.append({"rule": "backup_skipped_missing_key", "backup": resolved_backup})
         else:
-            tiers_used.append("tier2_qwen4_max_nothink")
-            with QwenMaxClient() as qwen:
+            is_qflash = resolved_backup == "qwen-flash"
+            tiers_used.append("tier2_qwen38_flash" if is_qflash else "tier2_qwen4_max_nothink")
+            q_cls = QwenFlashClient if is_qflash else QwenMaxClient
+            with q_cls() as qwen:
                 res_q = qwen.extract_image(
                     image_path=scan.local_path,
                     system_prompt=sys_prompt,
@@ -1787,10 +1811,11 @@ def _verify_errata_with_zoomed_crops(
     has_qwen = bool(os.environ.get("DASHSCOPE_API_KEY"))
     has_gemini = bool(os.environ.get("GEMINI_API_KEY"))
 
+    use_flash = resolved_backup == "flash" and has_gemini
     use_helium = resolved_backup == "helium" and has_gemini
     use_hydrogen = resolved_backup == "hydrogen" and has_gemini
-    use_qwen = resolved_backup == "qwen" and has_qwen
-    if not (use_helium or use_hydrogen or use_qwen):
+    use_qwen = resolved_backup in ("qwen", "qwen-flash") and has_qwen
+    if not (use_flash or use_helium or use_hydrogen or use_qwen):
         logger.warning(
             "Skipping Stage-1 zoomed errata verification for backup=%s: required API key is not set.",
             resolved_backup,
@@ -1927,9 +1952,15 @@ def _verify_errata_with_zoomed_crops(
             crops_list.append(spec_dict)
 
     with MuseEmberClient() as ember:
-        qwen = QwenMaxClient() if use_qwen else None
+        qwen = (
+            (QwenFlashClient() if resolved_backup == "qwen-flash" else QwenMaxClient())
+            if use_qwen
+            else None
+        )
         gemini: GeminiHydrogenClient | None = None
-        if use_helium:
+        if use_flash:
+            gemini = GeminiFlashClient(thinking_level="low")
+        elif use_helium:
             gemini = GeminiHeliumClient(thinking_level="minimal")
         elif use_hydrogen:
             gemini = GeminiHydrogenClient(thinking_level="low")
@@ -2195,6 +2226,8 @@ def extract_volume(
     enable_surgical_row_crops: bool = True,
     stitch_continuations: bool = True,
     overwrite: bool = False,
+    pdf_path: Path | None = None,
+    source_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Stage 1: Resumable extraction with immutable raw logs, tiling, gutter recovery, and errata proof."""
     resolved_backup = _resolve_backup_model(backup_model, enable_qwen_escalation)
@@ -2210,21 +2243,31 @@ def extract_volume(
     meta_cache = out_dir / "volume_metadata.json"
     scandata_cache = out_dir / "scandata.json"
     page_scans: list[PageScan] = []
-    with IAClient() as ia:
+    if pdf_path is not None:
+        from openindica_census.pdf_client import LocalPDFClient
+
+        pdf_client = LocalPDFClient(pdf_path, doc_id=ia_id, source_url=source_url)
         if overwrite or not meta_cache.exists():
-            try:
-                vmeta = ia.fetch_volume_custodial_metadata(ia_id)
-                meta_cache.write_text(json.dumps(vmeta, indent=2, ensure_ascii=False), encoding="utf-8")
-            except (httpx.HTTPError, OSError, ValueError):
-                pass
-        if overwrite or not scandata_cache.exists():
-            try:
-                sdata = ia.get_scandata(ia_id)
-                scandata_cache.write_text(json.dumps(sdata, indent=2, ensure_ascii=False), encoding="utf-8")
-            except (httpx.HTTPError, OSError, ValueError):
-                pass
+            vmeta = pdf_client.build_volume_custodial_metadata()
+            meta_cache.write_text(json.dumps(vmeta, indent=2, ensure_ascii=False), encoding="utf-8")
         for p in range(start_page, end_page + 1):
-            page_scans.append(ia.fetch_page_image(ia_id=ia_id, scan_page=p, dest_dir=scans_dir, width=2000))
+            page_scans.append(pdf_client.render_page_image(scan_page=p, dest_dir=scans_dir, width=2000))
+    else:
+        with IAClient() as ia:
+            if overwrite or not meta_cache.exists():
+                try:
+                    vmeta = ia.fetch_volume_custodial_metadata(ia_id)
+                    meta_cache.write_text(json.dumps(vmeta, indent=2, ensure_ascii=False), encoding="utf-8")
+                except (httpx.HTTPError, OSError, ValueError):
+                    pass
+            if overwrite or not scandata_cache.exists():
+                try:
+                    sdata = ia.get_scandata(ia_id)
+                    scandata_cache.write_text(json.dumps(sdata, indent=2, ensure_ascii=False), encoding="utf-8")
+                except (httpx.HTTPError, OSError, ValueError):
+                    pass
+            for p in range(start_page, end_page + 1):
+                page_scans.append(ia.fetch_page_image(ia_id=ia_id, scan_page=p, dest_dir=scans_dir, width=2000))
 
     page_records: dict[int, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -2416,6 +2459,10 @@ def assemble_volume(
         normalized_records,
         stitch_continuations=stitch_continuations,
     )
+    from openindica_census.paddle_corpus import heal_tables_with_2d_paddle_witness
+
+    paddle_sidecars_dir = (pages_dir / "paddle") if (pages_dir / "paddle").is_dir() else None
+    paddle_2d_healed = heal_tables_with_2d_paddle_witness(assembled_tables, paddle_sidecars_dir)
     page_continuity_warnings = check_printed_page_continuity(normalized_records)
     cross_table_checks = reconcile_cross_tables(assembled_tables)
 
@@ -2438,11 +2485,12 @@ def assemble_volume(
         spread_warnings=spread_warnings,
         errata=remapped_errata,
         scans_dir=scans_dir if scans_dir.is_dir() else None,
-        paddle_dir=(pages_dir / "paddle") if (pages_dir / "paddle").is_dir() else None,
+        paddle_dir=paddle_sidecars_dir,
         pipeline_version=__version__,
         git_commit=get_git_commit(),
         cross_table_checks=cross_table_checks,
         page_continuity_warnings=page_continuity_warnings,
+        paddle_2d_healed=paddle_2d_healed,
         reconcile_fn=reconcile_table,
     )
 
@@ -2462,6 +2510,8 @@ def run_volume(
     enable_surgical_row_crops: bool = True,
     stage2_only: bool = False,
     overwrite: bool = False,
+    pdf_path: Path | None = None,
+    source_url: str | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 extraction (unless `stage2_only=True`) followed by Stage 2 scholarly export."""
     if not stage2_only:
@@ -2479,6 +2529,8 @@ def run_volume(
             enable_surgical_row_crops=enable_surgical_row_crops,
             stitch_continuations=stitch_continuations,
             overwrite=overwrite,
+            pdf_path=pdf_path,
+            source_url=source_url,
         )
     return assemble_volume(
         ia_id=ia_id,

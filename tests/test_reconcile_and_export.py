@@ -598,19 +598,19 @@ def test_stage2_offline_assemble_volume_and_scholarly_formats(tmp_path: Path) ->
                 "model": "PaddleOCR-VL-1.8",
                 "image_size": [600, 800],
                 "latency_s": 1.2,
-                "markdown_text": "<table><tr><td>Poona</td><td>10</td></tr></table>",
+                "markdown_text": "<table><tr><th>Taluka</th><th>Males</th><th>Females</th><th>Total</th></tr><tr><td>Poona</td><td>10</td><td>20</td><td>30</td></tr></table>",
                 "blocks": [
                     {
                         "block_label": "table",
                         "block_bbox": [10, 20, 590, 780],
-                        "block_content": "<table><tr><td>Poona</td><td>10</td></tr></table>",
+                        "block_content": "<table><tr><th>Taluka</th><th>Males</th><th>Females</th><th>Total</th></tr><tr><td>Poona</td><td>10</td><td>20</td><td>30</td></tr></table>",
                     }
                 ],
                 "table_blocks": [
                     {
                         "block_label": "table",
                         "block_bbox": [10, 20, 590, 780],
-                        "block_content": "<table><tr><td>Poona</td><td>10</td></tr></table>",
+                        "block_content": "<table><tr><th>Taluka</th><th>Males</th><th>Females</th><th>Total</th></tr><tr><td>Poona</td><td>10</td><td>20</td><td>30</td></tr></table>",
                     }
                 ],
             }
@@ -724,13 +724,25 @@ def test_stage2_offline_assemble_volume_and_scholarly_formats(tmp_path: Path) ->
             json.dumps(p, ensure_ascii=False), encoding="utf-8"
         )
 
+    # Seed a stale top-level paddle_ocr.jsonl to ensure segregated export cleans up loose clutter
+    (tmp_path / "release").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "release" / "paddle_ocr.jsonl").write_text("stale\n", encoding="utf-8")
+
     qa = assemble_volume("synthetic_census", tmp_path)
     rel = tmp_path / "release"
     assert qa["tables_assembled"] == 1
+    assert not (rel / "paddle_ocr.jsonl").exists(), "Loose paddle_ocr.jsonl must not clutter top-level release/"
     for fn in (
         "README.md",
         "pages.jsonl",
-        "paddle_ocr.jsonl",
+        "paddle_ocr/README.md",
+        "paddle_ocr/pages.jsonl",
+        "paddle_ocr/full_document.md",
+        "paddle_ocr/tables_html/n0003_b00.html",
+        "paddle_ocr/tables_csv/n0003_b00.csv",
+        "paddle_ocr/paddle_tables.parquet",
+        "paddle_ocr/witness_comparison.parquet",
+        "paddle_ocr/witness_comparison.csv",
         "volume_narrative.md",
         "volume_full.md",
         "volume_reader.html",
@@ -761,15 +773,36 @@ def test_stage2_offline_assemble_volume_and_scholarly_formats(tmp_path: Path) ->
     assert len(pages_lines) == 4
     assert pages_lines[2]["page_class"] == "statistical_table_spread_verso"
 
-    # SQLite FTS5 query + paddle_ocr table
+    # SQLite FTS5 query + segregated paddle_ocr / paddle_tables / paddle_witness_comparison tables
     con = sqlite3.connect(rel / "volume.sqlite")
     try:
         fts_hits = con.execute("SELECT scan_page FROM pages_fts WHERE pages_fts MATCH 'Poona'").fetchall()
         assert len(fts_hits) >= 1
         paddle_rows = con.execute("SELECT scan_page, table_blocks_count FROM paddle_ocr").fetchall()
         assert paddle_rows == [(3, 1)]
+        ptbl_rows = con.execute("SELECT row_label, value_raw FROM paddle_tables ORDER BY col_index").fetchall()
+        assert ("Poona", "10") in ptbl_rows and ("Poona", "30") in ptbl_rows
+        comp_rows = con.execute(
+            "SELECT col_index, primary_raw, paddle_raw, comparison_status FROM paddle_witness_comparison ORDER BY col_index"
+        ).fetchall()
+        assert (0, "10", "10", "exact_match") in comp_rows
+        assert (1, "20", "20", "exact_match") in comp_rows
+        assert (2, "35", "30", "digit_disagreement") in comp_rows
     finally:
         con.close()
+
+    import duckdb
+
+    dcon = duckdb.connect(str(rel / "volume.duckdb"), read_only=True)
+    try:
+        dcomp = dcon.execute(
+            "SELECT comparison_status, COUNT(*) FROM paddle_witness_comparison GROUP BY 1"
+        ).fetchall()
+        dmap = dict(dcomp)
+        assert dmap.get("exact_match") == 2
+        assert dmap.get("digit_disagreement") == 1
+    finally:
+        dcon.close()
 
     # Stata .dta extended missing values roundtrip (.a nil, .b illegible, .c straddled)
     df_dta, meta_dta = pyreadstat.read_dta(str(rel / "volume_tidy.dta"), user_missing=True)
@@ -810,6 +843,8 @@ def test_hydrogen_client_thinking_config_and_backup_routing() -> None:
     # Default backup is hydrogen; helium/qwen/none supported; legacy enable_qwen_escalation=False disables
     assert _resolve_backup_model(None, True) == "hydrogen"
     assert _resolve_backup_model(None, False) == "none"
+    assert _resolve_backup_model("FLASH", True) == "flash"
+    assert _resolve_backup_model("qwen-flash", True) == "qwen-flash"
     assert _resolve_backup_model("HELIUM", True) == "helium"
     assert _resolve_backup_model("HYDROGEN", True) == "hydrogen"
     assert _resolve_backup_model("qwen", True) == "qwen"

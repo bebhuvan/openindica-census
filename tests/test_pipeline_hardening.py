@@ -1,0 +1,394 @@
+"""Deterministic regression tests for multi-era PCA/colonial reconciliation, stitching, and 2D witness."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import pyreadstat
+
+from openindica_census.pipeline import assemble_volume
+from openindica_census.reconcile import (
+    detect_mf_total_triples,
+    detect_percentage_groups,
+    is_non_additive_column,
+    parse_census_number,
+    reconcile_table,
+)
+from openindica_census.stitch import (
+    can_pair_facing_spread,
+    stitch_facing_spread,
+    stitch_vertical_continuations,
+)
+
+
+def test_pmf_persons_first_and_tru_stacked_pca_reconciliation() -> None:
+    """1961-1981 Primary Census Abstract layout: (Persons, Males, Females) + stacked T/R/U rows."""
+    columns = [
+        {"col_index": 0, "printed_col_num": "4", "header_path": ["Total Population", "Persons"]},
+        {"col_index": 1, "printed_col_num": "5", "header_path": ["Total Population", "Males"]},
+        {"col_index": 2, "printed_col_num": "6", "header_path": ["Total Population", "Females"]},
+        {"col_index": 3, "printed_col_num": "7", "header_path": ["Scheduled Castes", "Persons"]},
+        {"col_index": 4, "printed_col_num": "8", "header_path": ["Scheduled Castes", "Males"]},
+        {"col_index": 5, "printed_col_num": "9", "header_path": ["Scheduled Castes", "Females"]},
+    ]
+    triples = detect_mf_total_triples(columns)
+    assert (1, 2, 0) in triples
+    assert (4, 5, 3) in triples
+
+    table = {
+        "columns": columns,
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["Sangrur", "Jind Tehsil"], "row_label": "Total", "cells": ["1000", "520", "480", "200", "110", "90"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["Sangrur", "Jind Tehsil"], "row_label": "Rural", "cells": ["800", "415", "385", "170", "94", "76"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["Sangrur", "Jind Tehsil"], "row_label": "Urban", "cells": ["200", "105", "95", "30", "16", "14"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["Sangrur", "Narwana Tehsil"], "row_label": "Total", "cells": ["600", "310", "290", "120", "65", "55"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["Sangrur", "Narwana Tehsil"], "row_label": "Rural", "cells": ["500", "258", "242", "105", "57", "48"]},
+            {"row_index": 5, "row_type": "data", "group_path": ["Sangrur", "Narwana Tehsil"], "row_label": "Urban", "cells": ["100", "52", "48", "15", "8", "7"]},
+            {"row_index": 6, "row_type": "subtotal", "group_path": ["Sangrur"], "row_label": "Sangrur District Total", "cells": ["1600", "830", "770", "320", "175", "145"]},
+            {"row_index": 7, "row_type": "subtotal", "group_path": ["Sangrur"], "row_label": "Sangrur District Rural", "cells": ["1300", "673", "627", "275", "151", "124"]},
+            {"row_index": 8, "row_type": "subtotal", "group_path": ["Sangrur"], "row_label": "Sangrur District Urban", "cells": ["300", "157", "143", "45", "24", "21"]},
+        ],
+    }
+    rep = reconcile_table(table)
+    assert rep.failed == 0
+    rules_ran = {c.rule for c in rep.checks if c.status == "pass"}
+    assert "horizontal_m_plus_f" in rules_ran
+    assert "vertical_tru_total" in rules_ran
+
+
+def test_four_way_missingness_semantics_and_stata_codes(tmp_path: Path) -> None:
+    """Distinguish true zero/nil (0.0/.a), unavailable N.A. (.d), not-applicable (.e), illegible (.b)."""
+    pc_nil = parse_census_number("Nil")
+    assert pc_nil.is_nil is True and pc_nil.value == 0.0
+
+    pc_na = parse_census_number("N.A.")
+    assert pc_na.is_unavailable is True and pc_na.value is None
+
+    pc_napp = parse_census_number("N.App.")
+    assert pc_napp.is_not_applicable is True and pc_napp.value is None
+
+    pages_dir = tmp_path / "pages"
+    pages_dir.mkdir(parents=True)
+    (tmp_path / "volume_metadata.json").write_text(
+        json.dumps({"ia_id": "pca_missing_demo", "bibliographic": {"title": "Census 1961 PCA Demo"}}),
+        encoding="utf-8",
+    )
+    (pages_dir / "n0001.json").write_text(
+        json.dumps(
+            {
+                "ia_id": "pca_missing_demo",
+                "scan_page": 1,
+                "extraction": {
+                    "page_class": "statistical_table_single",
+                    "printed_page_number": "1",
+                    "table_title": "PCA Missingness Test",
+                    "is_facing_spread_half": "none",
+                    "prose_text": "",
+                    "columns": [
+                        {"col_index": 0, "printed_col_num": "1", "header_path": ["Col A"]},
+                        {"col_index": 1, "printed_col_num": "2", "header_path": ["Col B"]},
+                        {"col_index": 2, "printed_col_num": "3", "header_path": ["Col C"]},
+                        {"col_index": 3, "printed_col_num": "4", "header_path": ["Col D"]},
+                    ],
+                    "rows": [
+                        {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Unit 1", "cells": ["Nil", "N.A.", "N.App.", "[illegible]"]},
+                    ],
+                    "footnotes": ["N.A. denotes data not available for 1961."],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assemble_volume("pca_missing_demo", tmp_path)
+    df_dta, _ = pyreadstat.read_dta(str(tmp_path / "release" / "volume_tidy.dta"), user_missing=True)
+    assert list(df_dta["value_numeric"]) == ["a", "d", "e", "b"]
+
+
+def test_spine_straddling_superheader_and_alternating_sex_spread_pairing() -> None:
+    """Fix spine-straddling superheaders (n0135-136 Buddhist.) & alternating-sex verso pairing (n0087-88)."""
+    verso = {
+        "page_class": "statistical_table_spread_verso",
+        "is_facing_spread_half": "verso_left",
+        "printed_page_number": "104",
+        "table_title": "No. III. A.—General Statement of Population",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Hindoos.", "Under 12", "Number of persons."]},
+            {"col_index": 1, "printed_col_num": "8", "header_path": ["Mahomedans.", "Under 12", "Number of persons."]},
+            # Orphan right-edge verso column whose 'Buddhist.' superheader is printed on recto
+            {"col_index": 2, "printed_col_num": "14", "header_path": ["Under 12", "Number of persons."]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "1. Dahana", "cells": ["100", "20", "61"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["90", "15", "42"]},
+        ],
+    }
+    recto = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "105",
+        "table_title": "according to Education—continued.",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "16", "header_path": ["Buddhist.", "Above 12", "Number of persons."]},
+            {"col_index": 1, "printed_col_num": "20", "header_path": ["Christians.", "Under 12", "Number of persons."]},
+            {"col_index": 2, "printed_col_num": "32", "header_path": ["Total Population.", "Number of persons."]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "", "cells": ["9", "10", "200"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["8", "5", "160"]},
+        ],
+    }
+    stitched, _ = stitch_facing_spread(verso, recto)
+    assert stitched["columns"][2]["header_path"][0] == "Buddhist."
+    rep = reconcile_table(stitched)
+    assert rep.passed == 2 and rep.failed == 0
+
+    # Multi-spread verso mis-tagged recto_right with alternating empty female labels (~45% non-empty labels)
+    v_alt = dict(verso, page_class="statistical_table_spread_recto", is_facing_spread_half="recto_right")
+    v_alt["rows"] = [
+        {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "1. Dhulia", "cells": ["1", "2", "3"]},
+        {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["1", "2", "3"]},
+        {"row_index": 2, "row_type": "data", "group_path": [], "row_label": "2. Amalner", "cells": ["1", "2", "3"]},
+        {"row_index": 3, "row_type": "data", "group_path": [], "row_label": "", "cells": ["1", "2", "3"]},
+        {"row_index": 4, "row_type": "data", "group_path": [], "row_label": "", "cells": ["1", "2", "3"]},
+    ]
+    r_alt = dict(recto)
+    r_alt["columns"] = [
+        {"col_index": 0, "printed_col_num": "15", "header_path": ["Buddhist.", "Above 12", "Number of persons."]},
+        {"col_index": 1, "printed_col_num": "20", "header_path": ["Christians.", "Under 12", "Number of persons."]},
+        {"col_index": 2, "printed_col_num": "32", "header_path": ["Total Population.", "Number of persons."]},
+    ]
+    r_alt["rows"] = [
+        {"row_index": i, "row_type": "data", "group_path": [], "row_label": "", "cells": ["1", "1", "1"]}
+        for i in range(5)
+    ]
+    assert can_pair_facing_spread(v_alt, r_alt) is True
+
+
+def test_headerless_vertical_continuation_inherits_columns() -> None:
+    """Continuation pages without repeated column titles inherit the active table's column schema."""
+    p1 = {
+        "page_class": "statistical_table_single",
+        "printed_page_number": "10",
+        "table_title": "Primary Census Abstract",
+        "source_scan_pages": [10],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "1", "header_path": ["Population", "Persons"]},
+            {"col_index": 1, "printed_col_num": "2", "header_path": ["Population", "Males"]},
+            {"col_index": 2, "printed_col_num": "3", "header_path": ["Population", "Females"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "District A", "cells": ["100", "52", "48"]},
+        ],
+        "footnotes": [],
+    }
+    p2_headerless = {
+        "page_class": "statistical_table_single",
+        "printed_page_number": "11",
+        "table_title": "",
+        "source_scan_pages": [11],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "1", "header_path": ["1"]},
+            {"col_index": 1, "printed_col_num": "2", "header_path": ["2"]},
+            {"col_index": 2, "printed_col_num": "3", "header_path": ["3"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "District B", "cells": ["200", "105", "95"]},
+            {"row_index": 1, "row_type": "grand_total", "group_path": [], "row_label": "State Total", "cells": ["300", "157", "143"]},
+        ],
+        "footnotes": [],
+    }
+    stitched = stitch_vertical_continuations([p1, p2_headerless])
+    assert len(stitched) == 1
+    assert len(stitched[0]["rows"]) == 3
+    rep = reconcile_table(stitched[0])
+    assert rep.failed == 0 and rep.passed >= 4
+
+
+def test_unlabelled_two_row_total_brace_and_non_additive_rate_and_split_pct100() -> None:
+    """Verify n0040 rate headers, n0032 separate 100% partitions, and n0051 2-row unlabelled Total braces."""
+    assert is_non_additive_column({"header_path": ["Blind.", "Blind on total population."]}) is True
+    assert is_non_additive_column({"header_path": ["Lepers.", "Leper males on total male population."]}) is True
+
+    # n0032: 5 religion % columns (summing to 100%) + 2 sex % columns (summing to 100%) under flat 'Percentage'
+    pct_cols = [
+        {"col_index": 0, "header_path": ["Percentage", "Of Hindoos on total population."]},
+        {"col_index": 1, "header_path": ["Percentage", "Of Mahomedans on total population."]},
+        {"col_index": 2, "header_path": ["Percentage", "Of Buddhists on total population."]},
+        {"col_index": 3, "header_path": ["Percentage", "Of Christians on total population."]},
+        {"col_index": 4, "header_path": ["Percentage", "Of others on total population."]},
+        {"col_index": 5, "header_path": ["Percentage", "Of males on total population."]},
+        {"col_index": 6, "header_path": ["Percentage", "Of females on total population."]},
+    ]
+    pg = detect_percentage_groups(pct_cols)
+    assert pg == [[0, 1, 2, 3, 4]]
+
+    # n0051: Two collectorates, each with alternating [Males (labelled), Females ('')] taluka rows,
+    # followed by 2-row Total.. { [Males], [Females ('')] } and per-collectorate 'Grand [Total]'
+    table = {
+        "columns": [{"col_index": 0, "printed_col_num": "29", "header_path": ["Christians", "Under 1"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["KHANDESH"], "row_label": "1. Dhulia", "cells": ["2"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["KHANDESH"], "row_label": "", "cells": ["4"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["KHANDESH"], "row_label": "2. Amalner", "cells": ["3"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["KHANDESH"], "row_label": "", "cells": ["2"]},
+            {"row_index": 4, "row_type": "total", "group_path": ["KHANDESH"], "row_label": "Total..", "cells": ["5"]},
+            {"row_index": 5, "row_type": "total", "group_path": ["KHANDESH"], "row_label": "", "cells": ["6"]},
+            {"row_index": 6, "row_type": "grand_total", "group_path": ["KHANDESH"], "row_label": "Gran", "cells": ["11"]},
+            {"row_index": 7, "row_type": "data", "group_path": ["NASIK"], "row_label": "1. Nasik", "cells": ["7"]},
+            {"row_index": 8, "row_type": "data", "group_path": ["NASIK"], "row_label": "", "cells": ["3"]},
+            {"row_index": 9, "row_type": "data", "group_path": ["NASIK"], "row_label": "2. Sinnar", "cells": ["4"]},
+            {"row_index": 10, "row_type": "data", "group_path": ["NASIK"], "row_label": "", "cells": ["4"]},
+            {"row_index": 11, "row_type": "total", "group_path": ["NASIK"], "row_label": "Total..", "cells": ["11"]},
+            {"row_index": 12, "row_type": "total", "group_path": ["NASIK"], "row_label": "", "cells": ["7"]},
+            {"row_index": 13, "row_type": "grand_total", "group_path": ["NASIK"], "row_label": "Grand", "cells": ["18"]},
+        ],
+    }
+    rep = reconcile_table(table)
+    assert rep.failed == 0
+    assert rep.passed == 6
+
+
+def test_anti_goodhart_2d_orthogonal_paddle_witness_healing(tmp_path: Path) -> None:
+    """2D witness heals ONLY when horizontal + vertical equations intersect AND Paddle agrees; never alters genuine source typos."""
+    pages_dir = tmp_path / "pages"
+    paddle_dir = pages_dir / "paddle"
+    paddle_dir.mkdir(parents=True)
+    (tmp_path / "volume_metadata.json").write_text(
+        json.dumps({"ia_id": "witness_2d_test", "bibliographic": {"title": "2D Witness Anti-Goodhart Test"}}),
+        encoding="utf-8",
+    )
+
+    # Row 0 (Wullah): Primary misread Males as '12' instead of '15' -> breaks BOTH M+F==T (12+20!=35) AND vertical Males sum (12+42!=57).
+    # Row 1 (Kamal Khan): Authentic 1872 print error '42 + 24 = 61' (vertical Total is 35+61=96, AND Paddle ALSO reads '61'!) -> MUST NOT be altered!
+    (pages_dir / "n0001.json").write_text(
+        json.dumps(
+            {
+                "ia_id": "witness_2d_test",
+                "scan_page": 1,
+                "extraction": {
+                    "page_class": "statistical_table_single",
+                    "printed_page_number": "1",
+                    "table_title": "Table I",
+                    "is_facing_spread_half": "none",
+                    "prose_text": "Note: Literacy excludes children aged 0-4 years.",
+                    "columns": [
+                        {"col_index": 0, "printed_col_num": "1", "header_path": ["Hindoos", "Males"]},
+                        {"col_index": 1, "printed_col_num": "2", "header_path": ["Hindoos", "Females"]},
+                        {"col_index": 2, "printed_col_num": "3", "header_path": ["Hindoos", "Total"]},
+                    ],
+                    "rows": [
+                        {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Wullah", "cells": ["12", "20", "35"]},
+                        {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "Kamal Khan", "cells": ["42", "24", "61"]},
+                        {"row_index": 2, "row_type": "total", "group_path": [], "row_label": "Total", "cells": ["57", "44", "96"]},
+                    ],
+                    "footnotes": ["* Includes cantonment population."],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    html_tbl = (
+        "<table>"
+        "<tr><th>Town</th><th>Males</th><th>Females</th><th>Total</th></tr>"
+        "<tr><td>Wullah</td><td>15</td><td>20</td><td>35</td></tr>"
+        "<tr><td>Kamal Khan</td><td>42</td><td>24</td><td>61</td></tr>"
+        "<tr><td>Total</td><td>57</td><td>44</td><td>96</td></tr>"
+        "</table>"
+    )
+    (paddle_dir / "n0001.paddle.json").write_text(
+        json.dumps(
+            {
+                "model": "PaddleOCR-VL-1.8",
+                "blocks": [{"block_label": "table", "block_bbox": [0, 0, 500, 500], "block_content": html_tbl}],
+                "table_blocks": [{"block_label": "table", "block_bbox": [0, 0, 500, 500], "block_content": html_tbl}],
+                "markdown_text": html_tbl,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    qa = assemble_volume("witness_2d_test", tmp_path)
+    rel = tmp_path / "release"
+
+    # Wullah Males ('12' -> '15') healed via 2D orthogonal intersection; Kamal Khan ('61') preserved verbatim!
+    assert qa["paddle_2d_healed_cells"] == 1
+    tidy_rows = list(csv.DictReader((rel / "csv_tidy" / "witness_2d_test_t001_n0001.tidy.csv").open(encoding="utf-8")))
+    wullah_m = next(r for r in tidy_rows if r["row_label_tidy"] == "Wullah" and int(r["col_index"]) == 0)
+    assert wullah_m["raw_text"] == "15"
+    assert wullah_m["verification_status"] == "extraction_error_healed"
+
+    kamal_t = next(r for r in tidy_rows if r["row_label_tidy"] == "Kamal Khan" and int(r["col_index"]) == 2)
+    assert kamal_t["raw_text"] == "61"
+    assert kamal_t["verification_status"] == "flagged_discrepancy"
+
+    # Actionable verification_queue.csv & indicator_definitions.jsonl emitted
+    assert (rel / "verification_queue.csv").is_file()
+    vq_rows = list(csv.DictReader((rel / "verification_queue.csv").open(encoding="utf-8")))
+    assert len(vq_rows) >= 1
+    assert vq_rows[0]["verification_instruction"] != ""
+
+    assert (rel / "indicator_definitions.jsonl").is_file()
+    defs = [json.loads(line) for line in (rel / "indicator_definitions.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any("0-4 years" in d["text"] or "cantonment" in d["text"] for d in defs)
+
+
+def test_local_pdf_client_metadata_jbig2_detection_and_page_render(tmp_path: Path) -> None:
+    """Verify JBIG2-aware local PDF ingestion for Census of India Digital Library PDFs."""
+    from PIL import Image, ImageDraw
+
+    from openindica_census.pdf_client import LocalPDFClient, parse_census_library_keywords
+    from openindica_census.pipeline import _ensure_highres_scan
+
+    kw_meta = parse_census_library_keywords(
+        "Description = Union Primary Census Abstract; Publisher = Registrar General, India; "
+        "Year of Publication = 1962; Census Year = 1961; India/State = Punjab; = 52737;"
+    )
+    assert kw_meta["publication_year"] == 1962
+    assert kw_meta["census_year"] == 1961
+    assert kw_meta["state_or_region"] == "Punjab"
+    assert kw_meta["publisher"] == "Registrar General, India"
+
+    # Build a synthetic 2-page PDF + test JBIG2 filter marker detection
+    pages = []
+    for idx in (1, 2):
+        im = Image.new("RGB", (1200, 1600), (255, 255, 255))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle([80, 100, 1120, 1500], outline=(0, 0, 0), width=4)
+        draw.text((140, 160), f"Census 1961 PCA Page {idx}", fill=(0, 0, 0))
+        pages.append(im)
+    pdf_path = tmp_path / "census_1961_pca_demo.pdf"
+    pages[0].save(pdf_path, "PDF", resolution=300.0, save_all=True, append_images=pages[1:])
+
+    client = LocalPDFClient(pdf_path, doc_id="census_1961_pca_demo", source_url="https://censusindia.gov.in/nada/index.php/catalog/1234")
+    info = client.inspect_pdf()
+    assert info["total_pages"] == 2
+    assert info["jbig2_detected"] is False
+
+    vmeta = client.build_volume_custodial_metadata()
+    assert vmeta["doc_id"] == "census_1961_pca_demo"
+    assert vmeta["source"]["total_scan_pages"] == 2
+    assert len(vmeta["source"]["source_sha256"]) == 64
+    assert vmeta["source"]["jbig2_detected"] is False
+
+    scans_dir = tmp_path / "scans"
+    scan1 = client.render_page_image(scan_page=1, dest_dir=scans_dir, width=2000)
+    assert scan1.local_path.is_file()
+    assert scan1.dims_px[0] == 2000
+    assert scan1.render_method == "local_pdf_pdftoppm"
+
+    # Save volume_metadata.json with local_pdf_path so _ensure_highres_scan renders _w3000 offline
+    (tmp_path / "volume_metadata.json").write_text(json.dumps(vmeta), encoding="utf-8")
+    hi_path = _ensure_highres_scan("census_1961_pca_demo", 1, scans_dir, scan1.local_path)
+    assert hi_path.name == "n0001_w3000.jpg"
+    assert hi_path.is_file()
+    with Image.open(hi_path) as him:
+        assert him.size[0] == 3000
+
+    # Verify raw `/JBIG2Decode` stream detection flags lossy 1-bit digit-swap warning
+    jbig_pdf = tmp_path / "jbig2_sample.pdf"
+    jbig_pdf.write_bytes(pdf_path.read_bytes() + b"\n% /Filter /JBIG2Decode\n")
+    j_info = LocalPDFClient(jbig_pdf).inspect_pdf()
+    assert j_info["jbig2_detected"] is True
+    assert "JBIG2" in j_info["jbig2_warning"]

@@ -472,8 +472,10 @@ class QwenMaxClient:
         payload = {
             "model": self.model,
             "temperature": 0.0,
-            "max_tokens": 12000,
+            "max_tokens": 16384,
             "enable_thinking": False,
+            "vl_high_resolution_images": True,
+            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {
@@ -515,8 +517,9 @@ class QwenMaxClient:
             endpoint=self.URL,
             params={
                 "enable_thinking": False,
+                "vl_high_resolution_images": True,
                 "temperature": 0.0,
-                "max_tokens": 12000,
+                "max_tokens": 16384,
             },
             extracted_at=_utc_iso_now(),
         )
@@ -765,6 +768,56 @@ class GeminiHeliumClient(GeminiHydrogenClient):
             model=model,
             thinking_level=thinking_level,
             use_batch_pricing=use_batch_pricing,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+
+
+class GeminiFlashClient(GeminiHydrogenClient):
+    """Gemini 3.8 Flash (`gemini-3.8-flash`) low-cost escalation & witness client."""
+
+    IN_RATE_LIVE = 0.75
+    CACHED_IN_RATE_LIVE = 0.075
+    OUT_RATE_LIVE = 3.75
+    IN_RATE_BATCH = 0.375
+    CACHED_IN_RATE_BATCH = 0.0375
+    OUT_RATE_BATCH = 1.875
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "gemini-3.8-flash",
+        thinking_level: str | None = "low",
+        use_batch_pricing: bool = False,
+        timeout: float = 180.0,
+        max_retries: int = 4,
+    ) -> None:
+        super().__init__(
+            api_key=api_key,
+            model=model,
+            thinking_level=thinking_level,
+            use_batch_pricing=use_batch_pricing,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+
+
+class QwenFlashClient(QwenMaxClient):
+    """DashScope Qwen 3.8 Flash (`qwen3.8-flash`) ultra-low-cost high-res witness client."""
+
+    IN_RATE = 0.16
+    OUT_RATE = 0.47
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "qwen3.8-flash",
+        timeout: float = 180.0,
+        max_retries: int = 4,
+    ) -> None:
+        super().__init__(
+            api_key=api_key,
+            model=model,
             timeout=timeout,
             max_retries=max_retries,
         )

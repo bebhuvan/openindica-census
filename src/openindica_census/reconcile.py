@@ -9,6 +9,11 @@ from difflib import SequenceMatcher
 from typing import Any
 
 NIL_RE = re.compile(r"^(?:[.\-—–_…]+|nil|blank)$", re.IGNORECASE)
+UNAVAILABLE_RE = re.compile(r"^(?:n\.?\s*a\.?|not\s+available|unavailable|\?+)$", re.IGNORECASE)
+NOT_APPLICABLE_RE = re.compile(
+    r"^(?:n\.?\s*app\.?|not\s+applicable|inapplicable|x)$",
+    re.IGNORECASE,
+)
 FOOTNOTE_SUFFIX_RE = re.compile(r"([*†‡§‖¶]+)$")
 DITTO_PREFIX_RE = re.compile(r'^(?:,,|"|“|”|do\.?)\s+(.+)$', re.IGNORECASE)
 
@@ -24,7 +29,8 @@ AREA_AGA_HEADER_RE = re.compile(
 NON_ADDITIVE_HEADER_RE = re.compile(
     r"%|\b(?:percent(?:ages?|s)?|per\s+cent|rate|rates|ratio|ratios|average|averages|mean|"
     r"density|proportion|proportions|per\s+head|per\s+sq(?:uare)?|"
-    r"per\s+(?:100|1,?000|mille))\b",
+    r"per\s+(?:100|1,?000|mille)|"
+    r"on\s+total\s+(?:[a-z]+\s+){0,2}population)\b",
     re.IGNORECASE,
 )
 
@@ -84,6 +90,8 @@ class ParsedCell:
     currency_unit: str | None = None
     is_straddled: bool = False
     is_spanned_placeholder: bool = False
+    is_unavailable: bool = False
+    is_not_applicable: bool = False
 
 
 @dataclass
@@ -285,6 +293,12 @@ def parse_census_number(
     if not s_no_fn or NIL_RE.match(s_no_fn):
         return ParsedCell(raw=raw, value=0.0, is_nil=True, footnote_marker=fn_marker)
 
+    if UNAVAILABLE_RE.match(s_no_fn):
+        return ParsedCell(raw=raw, value=None, is_unavailable=True, footnote_marker=fn_marker)
+
+    if NOT_APPLICABLE_RE.match(s_no_fn):
+        return ParsedCell(raw=raw, value=None, is_not_applicable=True, footnote_marker=fn_marker)
+
     s_clean = s_no_fn.replace("·", ".").replace("−", "-").strip()
 
     if is_area_aga:
@@ -410,10 +424,18 @@ def _canonical_leaf_metric(leaf: str) -> str:
 
 
 def detect_mf_total_triples(columns: list[dict[str, Any]]) -> list[tuple[int, int, int]]:
-    """Detect adjacent (Males, Females, Total) column triples sharing a parent header."""
+    """Detect adjacent `(Males, Females, Total)` OR `(Persons/Total, Males, Females)` triples.
+
+    Always returns `(male_col_idx, female_col_idx, total_col_idx)`.
+    """
     triples: list[tuple[int, int, int]] = []
-    for i in range(len(columns) - 2):
+    tot_tokens = ("total", "persons", "person", "both sexes")
+    male_tokens = ("male", "males")
+    female_tokens = ("female", "females")
+    i = 0
+    while i <= len(columns) - 3:
         if any(is_non_additive_column(columns[k]) for k in (i, i + 1, i + 2)):
+            i += 1
             continue
         h0 = _leaf_header(columns[i])
         h1 = _leaf_header(columns[i + 1])
@@ -421,13 +443,16 @@ def detect_mf_total_triples(columns: list[dict[str, Any]]) -> list[tuple[int, in
         p0 = _parent_header(columns[i])
         p1 = _parent_header(columns[i + 1])
         p2 = _parent_header(columns[i + 2])
-        if (
-            h0 in ("male", "males")
-            and h1 in ("female", "females")
-            and h2 in ("total", "persons", "both sexes")
-            and p0 == p1 == p2
-        ):
-            triples.append((i, i + 1, i + 2))
+        if p0 == p1 == p2:
+            if h0 in male_tokens and h1 in female_tokens and h2 in tot_tokens:
+                triples.append((i, i + 1, i + 2))
+                i += 3
+                continue
+            if h0 in tot_tokens and h1 in male_tokens and h2 in female_tokens:
+                triples.append((i + 1, i + 2, i))
+                i += 3
+                continue
+        i += 1
     return triples
 
 
@@ -654,10 +679,19 @@ def detect_cross_religion_groups(columns: list[dict[str, Any]]) -> list[tuple[in
     return groups
 
 
+def _pct_leaf_partition_bucket(col: dict[str, Any]) -> str:
+    leaf = _leaf_header(col)
+    if "houses" in leaf or "inhabitants of houses" in leaf:
+        return "houses"
+    if leaf in ("male", "males", "female", "females") or leaf.startswith(("of male", "of female")):
+        return "sex"
+    return "general"
+
+
 def detect_percentage_groups(columns: list[dict[str, Any]]) -> list[list[int]]:
-    """Detect contiguous groups of >= 4 columns sharing a percentage-distribution parent header."""
+    """Detect contiguous groups of >= 4 columns sharing a percentage-distribution parent & partition."""
     groups: list[list[int]] = []
-    cur_parent: str | None = None
+    cur_key: tuple[str, str] | None = None
     cur_cols: list[int] = []
     for idx, col in enumerate(columns):
         parent = _parent_header(col)
@@ -675,12 +709,13 @@ def detect_percentage_groups(columns: list[dict[str, Any]]) -> list[list[int]]:
         is_pct = (
             ("percent" in parent or "per cent" in parent or "%" in parent) and not is_rate_pct
         )
-        if is_pct and parent == cur_parent:
+        key = (parent, _pct_leaf_partition_bucket(col)) if is_pct else None
+        if is_pct and key == cur_key:
             cur_cols.append(idx)
         else:
             if len(cur_cols) >= 4:
                 groups.append(cur_cols)
-            cur_parent = parent if is_pct else None
+            cur_key = key
             cur_cols = [idx] if is_pct else []
     if len(cur_cols) >= 4:
         groups.append(cur_cols)
@@ -936,13 +971,26 @@ def _is_not_distinguished_row(row: dict[str, Any]) -> bool:
 
 
 def _is_grand_total_row(row: dict[str, Any]) -> bool:
-    lbl = str(row.get("row_label") or "").lower()
+    lbl = _strip_label_dots(str(row.get("row_label") or "")).lower()
     return (
         row.get("row_type") == "grand_total"
         or "grand total" in lbl
+        or lbl.startswith("gran")
         or "total of presidency" in lbl
         or "total of the presidency" in lbl
     )
+
+
+def _tru_sector_token(row: dict[str, Any]) -> str | None:
+    """Return `'total'`, `'rural'`, or `'urban'` for post-independence PCA T/R/U sector rows."""
+    lbl = _strip_label_dots(str(row.get("row_label") or "")).lower().strip()
+    if lbl in ("total", "t") or lbl.endswith(" total"):
+        return "total"
+    if lbl in ("rural", "r") or lbl.endswith(" rural"):
+        return "rural"
+    if lbl in ("urban", "u") or lbl.endswith(" urban"):
+        return "urban"
+    return None
 
 
 def _group_key(row: dict[str, Any]) -> str:
@@ -1463,17 +1511,44 @@ def _run_vertical_checks(
                 )
         return
 
-    # Bottom-up tables: detect 3-row [Males, Females, Total/subtotal] entity blocks first
+    # Bottom-up & PCA stacked T/R/U (`Total = Rural + Urban`) 3-row entity blocks
     consumed: set[int] = set()
     entity_summary_positions: list[int] = []
+    tru_triples: list[tuple[int, int, int, str]] = []
     k = 0
     while k + 2 < len(non_sec_positions):
         p0, p1, p2 = non_sec_positions[k], non_sec_positions[k + 1], non_sec_positions[k + 2]
         r0, r1, r2 = rows[p0], rows[p1], rows[p2]
+        rt0, rt1, rt2 = r0.get("row_type"), r1.get("row_type"), r2.get("row_type")
         if (
-            r0.get("row_type") == "data"
-            and r1.get("row_type") == "data"
-            and r2.get("row_type") in ("subtotal", "total", "grand_total")
+            rt0 == rt1 == rt2
+            and rt0 in ("data", "subtotal", "total", "grand_total")
+            and _tru_sector_token(r0) == "total"
+            and _tru_sector_token(r1) == "rural"
+            and _tru_sector_token(r2) == "urban"
+        ):
+            _check_group_sum(
+                checks=checks,
+                rule_name="vertical_tru_total",
+                data_positions=[p1, p2],
+                summary_pos=p0,
+                rows=rows,
+                row_idx_by_pos=row_idx_by_pos,
+                parsed_by_pos=parsed_by_pos,
+                columns=columns,
+                skip_col=skip_col,
+                is_currency_col=is_currency_col,
+                tol=tol,
+            )
+            tru_triples.append((p0, p1, p2, str(rt0)))
+            consumed.update((p0, p1, p2))
+            k += 3
+            continue
+
+        if (
+            rt0 == "data"
+            and rt1 == "data"
+            and rt2 in ("subtotal", "total", "grand_total")
             and _is_pure_sex_label(r0, "male")
             and _is_pure_sex_label(r1, "female")
             and _is_total_label(r2)
@@ -1496,6 +1571,33 @@ def _run_vertical_checks(
             k += 3
         else:
             k += 1
+
+    # Roll up PCA stacked T/R/U data triples into subtotal/total/grand_total T/R/U summary triples
+    if tru_triples:
+        pending_t: list[int] = []
+        pending_r: list[int] = []
+        pending_u: list[int] = []
+        for p_tot, p_rur, p_urb, rtype in tru_triples:
+            if rtype == "data":
+                pending_t.append(p_tot)
+                pending_r.append(p_rur)
+                pending_u.append(p_urb)
+            elif rtype in ("subtotal", "total", "grand_total") and pending_t:
+                for d_list, s_pos in ((pending_t, p_tot), (pending_r, p_rur), (pending_u, p_urb)):
+                    _check_group_sum(
+                        checks=checks,
+                        rule_name="vertical_group_subtotal",
+                        data_positions=d_list,
+                        summary_pos=s_pos,
+                        rows=rows,
+                        row_idx_by_pos=row_idx_by_pos,
+                        parsed_by_pos=parsed_by_pos,
+                        columns=columns,
+                        skip_col=skip_col,
+                        is_currency_col=is_currency_col,
+                        tol=tol,
+                    )
+                pending_t, pending_r, pending_u = [], [], []
 
     # Walk remaining rows for group subtotals, sex-stratified totals, and grand totals
     summary_types = ("subtotal", "total", "grand_total")
@@ -1608,12 +1710,84 @@ def _run_vertical_checks(
                 idx += adv
                 continue
 
-        # Check table-wide grand total after intermediate group summaries
+        # Check unlabelled alternating 2-row pair brace: Total.. { [Males], [Females ('')] } + Grand Total (e.g. n0051)
+        if (
+            idx + 2 < len(non_sec_positions)
+            and len(filtered_data) >= 4
+            and len(filtered_data) % 2 == 0
+        ):
+            pos_next = non_sec_positions[idx + 1]
+            pos_gt = non_sec_positions[idx + 2]
+            r_next = rows[pos_next]
+            r_gt = rows[pos_gt]
+            next_lbl_clean = _strip_label_dots(str(r_next.get("row_label") or "")).strip()
+            odd_empty = sum(
+                1
+                for dp in filtered_data[1::2]
+                if not _strip_label_dots(str(rows[dp].get("row_label") or "")).strip()
+            )
+            if (
+                pos_next not in consumed
+                and pos_gt not in consumed
+                and not _has_total_and_sex(r, "male")
+                and not next_lbl_clean
+                and r_next.get("row_type") in ("subtotal", "total", "data")
+                and _is_grand_total_row(r_gt)
+                and odd_empty >= (len(filtered_data) // 2) - 1
+            ):
+                _check_group_sum(
+                    checks,
+                    "vertical_group_subtotal",
+                    filtered_data[0::2],
+                    pos,
+                    rows,
+                    row_idx_by_pos,
+                    parsed_by_pos,
+                    columns,
+                    skip_col,
+                    is_currency_col,
+                    tol,
+                )
+                _check_group_sum(
+                    checks,
+                    "vertical_group_subtotal",
+                    filtered_data[1::2],
+                    pos_next,
+                    rows,
+                    row_idx_by_pos,
+                    parsed_by_pos,
+                    columns,
+                    skip_col,
+                    is_currency_col,
+                    tol,
+                )
+                _check_group_sum(
+                    checks,
+                    "vertical_sex_stratified_total",
+                    [pos, pos_next],
+                    pos_gt,
+                    rows,
+                    row_idx_by_pos,
+                    parsed_by_pos,
+                    columns,
+                    skip_col,
+                    is_currency_col,
+                    tol,
+                )
+                group_summaries.append(pos_gt)
+                group_data = []
+                idx += 3
+                continue
+
+        # Check table-wide grand total after intermediate group summaries (strictly end-of-table only)
         is_last = idx == len(non_sec_positions) - 1
-        last_sum_gkey = _group_key(rows[group_summaries[-1]]) if group_summaries else ""
-        if not filtered_data and len(group_summaries) >= 2 and (
-            _is_grand_total_row(r)
-            or (r_type == "total" and is_last and (not s_gkey or s_gkey != last_sum_gkey))
+        prior_gkeys = {_group_key(rows[gs]) for gs in group_summaries if _group_key(rows[gs])}
+        if (
+            is_last
+            and not filtered_data
+            and len(group_summaries) >= 2
+            and (_is_grand_total_row(r) or r_type == "total")
+            and (not s_gkey or s_gkey not in prior_gkeys)
         ):
             _check_group_sum(
                 checks,

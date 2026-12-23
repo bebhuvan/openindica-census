@@ -1,6 +1,16 @@
 # OpenIndica-Census — Engineering Learning Log
 
-> **Last Verified:** 2026-12-18 (Pre-Flight Verification Gate on `variouscensusin05unkngoog`, *Census of the Bombay Presidency, 1872*, Part III)
+> **Last Verified:** 2026-12-23 (766-page 1872 Bombay Data Store Hardening, Segregated `paddle_ocr/` Corpus, Local PDF Ingestion & 12-Config Fair Knob Audit)
+
+---
+
+## 0. 2026-12-23 — Data Store Hardening, Segregated `paddle_ocr/`, Multi-Era PCA Rules & Fair Knob Audit (`$0.9813` total spend)
+- **Stage-2 Forensic Root Causes Fixed (`$0.00`, 766-page `data/bombay_1872_part3/`):**
+  - Inspected scans `n0031–32`, `n0033`, `n0035`, `n0037`, `n0040`, `n0051`, `n0087–88`, `n0135–136` and fixed: (1) spine-straddling superheaders (`Buddhist.`, `Others.`) across facing spreads + alternating-sex multi-spread verso pairing (`341 -> 328` tables); (2) unlabelled 2-row `Total.. { [Males], [Females] } -> Grand Total` collectorate blocks (`n0051`, fixing `85%` false fail rate on `vertical_grand_total`); (3) distinct `100%` religion vs. sex sub-partitions under flat `Percentage` headers (`n0032`, fixing `200%` false failures); (4) `"X on total ... population"` rate columns (`n0040`); (5) anti-Goodhart **2D orthogonal `PaddleOCR-VL-1.8` witness healing** (`48` cells healed across 766 pp.; `7/7` visually scan-checked = `100%` precision, `0` false positives). Result: **`82.36% -> 85.96%` math pass rate (`87,729` pass / `14,326` fail, `-3,845` failures)**, `11,201/11,201` `MANIFEST.sha256` OK.
+- **Segregated Parallel `release/paddle_ocr/` Corpus & DFI Multi-Era Readiness (`$0.00`):**
+  - Isolated all secondary PaddleOCR outputs into `release/paddle_ocr/` (`pages.jsonl`, `full_document.md`, `925` `tables_html/` & `tables_csv/`, `paddle_tables.parquet` with `408,806` cells, `witness_comparison.parquet`/`.csv` comparing `640,647` cells at `86.72%` comparable agreement) + DuckDB/SQLite views, uncapped `verification_queue.csv` (`16,554` actionable items), `indicator_definitions.jsonl` (`387` entries), `(Persons, Males, Females)` + stacked `Total = Rural + Urban` + 4-way missingness (`.a`–`.e`) + headerless vertical continuations, and JBIG2-aware `LocalPDFClient` (`--pdf`).
+- **12-Config Knob-Controlled Golden Benchmark (`eval/benchmark.py`, `$0.9813` <= `$5.00` cap):**
+  - Verified `"thinking": {"type": "disabled"}` on `deepseek-flash` (`0` thoughts, `0` truncations, `3.0s` crop; full-page/band2x `G2=29–50%`, `G4=85–94%` — fairly retired behind Ember); verified DashScope `qwen3.8-flash` (`vl_high_resolution_images=True, enable_thinking=False`: `G1=108/110 [T/T/T]` at `$0.0046`, `band2x` `G4=88/88`, `G2=64/74`) and `gemini-3.8-flash` (`low`, `0` thoughts: `G1=109/110 [T/T/T]`, `G4=88/88`, `G2=50/62` at half Hydrogen's cost); wired `--backup flash` and `--backup qwen-flash`.
 
 ---
 

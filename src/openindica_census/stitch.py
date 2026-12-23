@@ -483,13 +483,14 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
     rp = _parse_int_token(recto.get("printed_page_number"))
     page_continues = vp is not None and rp is not None and vp % 2 == 0 and rp == vp + 1
 
-    # Multi-spread wide tables (e.g., 55-col No. II.A where spread 2's verso starts at col 29)
-    # often get tagged recto_right on the verso too; allow pairing ONLY when strong structural
-    # verso+recto cues hold (populated verso labels, empty recto labels, and col/page+title continuity).
+    # Multi-spread wide tables (e.g., 55-col No. II.A/II.B where spread 2's verso starts at col 29)
+    # often get tagged recto_right on the verso too, and alternating-sex versos naturally have ~40-50%
+    # non-empty labels; allow pairing ONLY when strong structural verso+recto cues hold.
     if v_tagged_recto:
         return (
-            v_nonempty_lbl >= 0.50
+            v_nonempty_lbl >= 0.35
             and r_empty_lbl >= 0.80
+            and (v_nonempty_lbl - (1.0 - r_empty_lbl)) >= 0.25
             and (col_continues or (page_continues and title_matches))
         )
 
@@ -768,6 +769,49 @@ def _align_verso_recto_data(
     return aligned
 
 
+def _repair_gutter_straddled_headers(
+    v_cols: list[dict[str, Any]],
+    r_cols: list[dict[str, Any]],
+) -> None:
+    """Repair spine-straddling superheaders split across facing verso and recto pages in place."""
+    if not v_cols or not r_cols:
+        return
+
+    r0_hp = [str(x).strip() for x in (r_cols[0].get("header_path") or []) if str(x).strip()]
+    if len(r0_hp) >= 2:
+        r0_top = r0_hp[0]
+        r0_top_norm = _norm_header_seg(r0_top)
+        existing_r_subs = {
+            tuple(_norm_header_seg(x) for x in (rc.get("header_path") or [])[1:])
+            for rc in r_cols
+            if (rc.get("header_path") or [])
+            and _norm_header_seg((rc.get("header_path") or [""])[0]) == r0_top_norm
+        }
+        # Case 1: Trailing verso columns missing their top-level superheader printed on recto (e.g. n0135-136 'Buddhist.')
+        for idx in range(len(v_cols) - 1, -1, -1):
+            vc_hp = [str(x).strip() for x in (v_cols[idx].get("header_path") or []) if str(x).strip()]
+            if len(vc_hp) == len(r0_hp) - 1:
+                sub_sig = tuple(_norm_header_seg(x) for x in vc_hp)
+                if sub_sig not in existing_r_subs:
+                    v_cols[idx]["header_path"] = [r0_top, *vc_hp]
+                    continue
+            break
+
+    # Case 2: Trailing verso column has [Group, Metric/Pct, Leaf] and leading recto cols have [VariantGroup, Leaf]
+    v_last_hp = [str(x).strip() for x in (v_cols[-1].get("header_path") or []) if str(x).strip()]
+    if len(v_last_hp) == 3 and len(r0_hp) == 2:
+        v_top_stem = _norm_header_seg(v_last_hp[0]).split()[0][:5]
+        r_top_stem = _norm_header_seg(r0_hp[0]).split()[0][:5]
+        if v_top_stem and len(v_top_stem) >= 4 and v_top_stem == r_top_stem:
+            r0_top_norm = _norm_header_seg(r0_hp[0])
+            for rc in r_cols:
+                rc_hp = [str(x).strip() for x in (rc.get("header_path") or []) if str(x).strip()]
+                if len(rc_hp) == 2 and _norm_header_seg(rc_hp[0]) == r0_top_norm:
+                    rc["header_path"] = [v_last_hp[0], v_last_hp[1], rc_hp[1]]
+                else:
+                    break
+
+
 def stitch_facing_spread(
     verso: dict[str, Any],
     recto: dict[str, Any],
@@ -796,6 +840,7 @@ def stitch_facing_spread(
         }
         merged_cols.append(c_out)
     offset = len(merged_cols)
+    recto_merged_slice: list[dict[str, Any]] = []
     for i, rc in enumerate(r_cols):
         c_out = {
             "col_index": offset + i,
@@ -804,7 +849,9 @@ def stitch_facing_spread(
             "spread_half": "recto",
             "source_col_index": i,
         }
-        merged_cols.append(c_out)
+        recto_merged_slice.append(c_out)
+    _repair_gutter_straddled_headers(merged_cols, recto_merged_slice)
+    merged_cols.extend(recto_merged_slice)
 
     v_data = [r for r in v_rows if r.get("row_type") != "section_header"]
     r_data = [r for r in r_rows if r.get("row_type") != "section_header"]
@@ -931,6 +978,20 @@ def _strip_contd(title: str) -> str:
     return re.sub(r"[\s.—–\-]+$", "", s).strip()
 
 
+_BARE_COL_INDEX_RE = re.compile(r"^(?:col(?:umn)?[.\s_-]*)?\(?\d{1,3}\)?\.?$", re.IGNORECASE)
+
+
+def _is_headerless_continuation_cols(cols: list[dict[str, Any]]) -> bool:
+    """Return True if every column has only empty or bare column-index placeholder headers."""
+    if not cols:
+        return False
+    for c in cols:
+        hp = [str(h).strip() for h in (c.get("header_path") or []) if str(h).strip()]
+        if any(not _BARE_COL_INDEX_RE.match(seg) for seg in hp):
+            return False
+    return True
+
+
 def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, Any]) -> bool:
     """Return True if next_table is a vertical multi-page continuation of prev_table."""
     p_cols = prev_table.get("columns") or []
@@ -956,6 +1017,15 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
     p_sig = _col_signature(prev_table)
     n_sig = _col_signature(next_table)
     if any(p_sig) and p_sig == n_sig:
+        return True
+
+    # Headerless multi-page continuation (common in 1961-1981 PCAs and DCHBs)
+    if (
+        any(p_sig)
+        and not _is_headerless_continuation_cols(p_cols)
+        and _is_headerless_continuation_cols(n_cols)
+        and (not next_title.strip() or has_contd if (has_contd := any(k in next_title.lower() for k in ("contd", "continued", "cont."))) else False or not n_ids)
+    ):
         return True
 
     next_low = next_title.lower()

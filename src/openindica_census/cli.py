@@ -86,7 +86,7 @@ def extract_volume_cmd(
         str,
         typer.Option(
             "--backup",
-            help="Tier-2 full-page fallback & zoomed errata witness: helium, hydrogen, qwen, or none.",
+            help="Tier-2 full-page fallback & zoomed errata witness: flash, qwen-flash, helium, hydrogen, qwen, or none.",
         ),
     ] = "hydrogen",
     qwen_escalation: Annotated[
@@ -112,6 +112,12 @@ def extract_volume_cmd(
     overwrite: Annotated[
         bool, typer.Option("--overwrite", help="Re-extract pages even if checkpoints already exist.")
     ] = False,
+    pdf: Annotated[
+        Path | None, typer.Option("--pdf", help="Optional local PDF path (e.g. Census Digital Library PDF).")
+    ] = None,
+    source_url: Annotated[
+        str | None, typer.Option("--source-url", help="Optional canonical catalog URL for --pdf sources.")
+    ] = None,
 ) -> None:
     """Stage 1 only: extract scans and write immutable per-page checkpoints & proof crops."""
     records = extract_volume(
@@ -128,6 +134,8 @@ def extract_volume_cmd(
         enable_surgical_row_crops=surgical_row_crops,
         stitch_continuations=stitch_continuations,
         overwrite=overwrite,
+        pdf_path=pdf,
+        source_url=source_url,
     )
     console.print_json(data={"ia_id": ia_id, "pages_extracted": len(records), "out_dir": str(out_dir)})
 
@@ -171,7 +179,7 @@ def run_volume_cmd(
         str,
         typer.Option(
             "--backup",
-            help="Tier-2 full-page fallback & zoomed errata witness: helium, hydrogen, qwen, or none.",
+            help="Tier-2 full-page fallback & zoomed errata witness: flash, qwen-flash, helium, hydrogen, qwen, or none.",
         ),
     ] = "hydrogen",
     qwen_escalation: Annotated[
@@ -187,6 +195,12 @@ def run_volume_cmd(
     surgical_row_crops: Annotated[bool, typer.Option("--row-crops/--no-row-crops", help="Enable surgical 2x row-band recovery crops.")] = True,
     stage2_only: Annotated[bool, typer.Option("--stage2-only", help="Skip Stage 1 extraction and run Stage 2 assembly only ($0).")] = False,
     overwrite: Annotated[bool, typer.Option("--overwrite", help="Re-extract pages even if checkpoints already exist.")] = False,
+    pdf: Annotated[
+        Path | None, typer.Option("--pdf", help="Optional local PDF path (e.g. Census Digital Library PDF).")
+    ] = None,
+    source_url: Annotated[
+        str | None, typer.Option("--source-url", help="Optional canonical catalog URL for --pdf sources.")
+    ] = None,
 ) -> None:
     """Run Stage 1 extraction (unless --stage2-only) followed by Stage 2 scholarly export."""
     qa = run_volume(
@@ -204,6 +218,8 @@ def run_volume_cmd(
         enable_surgical_row_crops=surgical_row_crops,
         stage2_only=stage2_only,
         overwrite=overwrite,
+        pdf_path=pdf,
+        source_url=source_url,
     )
     console.print_json(data=qa)
 

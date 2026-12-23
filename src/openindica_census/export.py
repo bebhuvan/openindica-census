@@ -27,6 +27,7 @@ from openindica_census.narrative import (
     write_volume_narrative_md,
     write_volume_reader_html,
 )
+from openindica_census.paddle_corpus import export_paddle_corpus
 from openindica_census.provenance import (
     TIDY_SCHEMA_FIELDS,
     normalize_volume_meta,
@@ -37,7 +38,6 @@ from openindica_census.provenance import (
     write_ddi_codebook_xml,
     write_frictionless_datapackage,
     write_manifest_sha256,
-    write_paddle_ocr_jsonl,
     write_pages_jsonl,
     write_release_readme,
     write_volume_metadata,
@@ -492,6 +492,8 @@ def _build_tidy_rows(
                     "crop_provenance_ref": crop_ref,
                     "source_page_url": row_url,
                     "_is_spanned_placeholder": is_spanned,
+                    "_is_unavailable": bool(getattr(pc, "is_unavailable", False)),
+                    "_is_not_applicable": bool(getattr(pc, "is_not_applicable", False)),
                 }
             )
     return tidy_rows
@@ -809,6 +811,10 @@ def _write_volume_stata_dta(
                 val_num: Any = "c"
             elif r["is_illegible"]:
                 val_num = "b"
+            elif r.get("_is_unavailable"):
+                val_num = "d"
+            elif r.get("_is_not_applicable"):
+                val_num = "e"
             elif r["is_nil"]:
                 val_num = "a"
             else:
@@ -865,6 +871,8 @@ def _write_volume_stata_dta(
             "a": "nil/structural",
             "b": "illegible",
             "c": "straddled/spanned placeholder",
+            "d": "unavailable (N.A.)",
+            "e": "not applicable",
         },
         var_map["verification_status"]: {v: k for k, v in VERIFICATION_STATUS_CODES.items()},
         var_map["row_type"]: {v: k for k, v in ROW_TYPE_CODES.items()},
@@ -882,7 +890,7 @@ def _write_volume_stata_dta(
         column_labels=col_labels,
         version=15,
         variable_value_labels=value_labels,
-        missing_user_values={var_map["value_numeric"]: ["a", "b", "c"]},
+        missing_user_values={var_map["value_numeric"]: ["a", "b", "c", "d", "e"]},
     )
     return out_path
 
@@ -1257,7 +1265,7 @@ def _write_volume_duckdb(
     errata_rows: list[dict[str, Any]],
     geo_rows: list[dict[str, Any]],
     pages_jsonl: Path,
-    paddle_jsonl: Path | None = None,
+    paddle_bundle: dict[str, Any] | None = None,
 ) -> Path:
     if out_path.exists():
         out_path.unlink()
@@ -1388,6 +1396,7 @@ def _write_volume_duckdb(
                 page_rows,
             )
 
+        paddle_jsonl = (paddle_bundle or {}).get("pages_jsonl")
         if paddle_jsonl is not None and paddle_jsonl.is_file():
             con.execute(
                 """
@@ -1424,6 +1433,18 @@ def _write_volume_duckdb(
                     "INSERT INTO paddle_ocr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     paddle_rows,
                 )
+        ptables_pq = (paddle_bundle or {}).get("tables_parquet")
+        if ptables_pq is not None and ptables_pq.is_file():
+            con.execute(
+                "CREATE TABLE paddle_tables AS SELECT * FROM read_parquet(?)",
+                [str(ptables_pq)],
+            )
+        pcomp_pq = (paddle_bundle or {}).get("witness_comparison_parquet")
+        if pcomp_pq is not None and pcomp_pq.is_file():
+            con.execute(
+                "CREATE TABLE paddle_witness_comparison AS SELECT * FROM read_parquet(?)",
+                [str(pcomp_pq)],
+            )
     finally:
         con.close()
     return out_path
@@ -1436,7 +1457,7 @@ def _write_volume_sqlite(
     errata_rows: list[dict[str, Any]],
     geo_rows: list[dict[str, Any]],
     pages_jsonl: Path,
-    paddle_jsonl: Path | None = None,
+    paddle_bundle: dict[str, Any] | None = None,
 ) -> Path:
     """Create SQLite 3 database with 5 core tables + FTS5 ``pages_fts`` index."""
     if out_path.exists():
@@ -1609,6 +1630,7 @@ def _write_volume_sqlite(
                     "INSERT INTO pages_fts(scan_page, printed_page, page_class, table_title, prose_text, footnotes, source_page_url) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (sp, pp, pc, tt, pt, fn_joined, surl),
                 )
+        paddle_jsonl = (paddle_bundle or {}).get("pages_jsonl")
         if paddle_jsonl is not None and paddle_jsonl.is_file():
             con.execute(
                 """
@@ -1644,6 +1666,81 @@ def _write_volume_sqlite(
                 con.executemany(
                     "INSERT INTO paddle_ocr VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     paddle_rows_sq,
+                )
+            con.execute(
+                """
+                CREATE TABLE paddle_tables (
+                    ia_id TEXT, scan_page INTEGER, printed_page TEXT,
+                    table_block_index INTEGER, bbox_json TEXT,
+                    row_index INTEGER, col_index INTEGER,
+                    row_label TEXT, column_header TEXT,
+                    value_raw TEXT, value_numeric REAL,
+                    is_nil INTEGER, source_page_url TEXT
+                )
+                """
+            )
+            pt_rows = [
+                (
+                    r["ia_id"],
+                    int(r["scan_page"]),
+                    r["printed_page"],
+                    int(r["table_block_index"]),
+                    r["bbox_json"],
+                    int(r["row_index"]),
+                    int(r["col_index"]),
+                    r["row_label"],
+                    r["column_header"],
+                    r["value_raw"],
+                    r["value_numeric"],
+                    int(bool(r["is_nil"])),
+                    r["source_page_url"],
+                )
+                for r in ((paddle_bundle or {}).get("table_cell_rows") or [])
+            ]
+            if pt_rows:
+                con.executemany(
+                    "INSERT INTO paddle_tables VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    pt_rows,
+                )
+            con.execute(
+                """
+                CREATE TABLE paddle_witness_comparison (
+                    table_id TEXT, scan_page INTEGER, printed_page TEXT,
+                    row_index INTEGER, col_index INTEGER,
+                    row_label TEXT, column_header TEXT,
+                    primary_raw TEXT, primary_numeric REAL,
+                    paddle_raw TEXT, paddle_numeric REAL,
+                    paddle_matched_row_label TEXT, row_match_score REAL,
+                    comparison_status TEXT, primary_verification_status TEXT,
+                    source_page_url TEXT
+                )
+                """
+            )
+            pc_rows = [
+                (
+                    r["table_id"],
+                    int(r["scan_page"]),
+                    r["printed_page"],
+                    int(r["row_index"]),
+                    int(r["col_index"]),
+                    r["row_label"],
+                    r["column_header"],
+                    r["primary_raw"],
+                    r["primary_numeric"],
+                    r["paddle_raw"],
+                    r["paddle_numeric"],
+                    r["paddle_matched_row_label"],
+                    float(r["row_match_score"]),
+                    r["comparison_status"],
+                    r["primary_verification_status"],
+                    r["source_page_url"],
+                )
+                for r in ((paddle_bundle or {}).get("comparison_rows") or [])
+            ]
+            if pc_rows:
+                con.executemany(
+                    "INSERT INTO paddle_witness_comparison VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    pc_rows,
                 )
         con.commit()
     finally:
@@ -1743,6 +1840,174 @@ def _ensure_crop_thumbnail(
     return rel, digest
 
 
+def _build_verification_instruction(item: dict[str, Any], *, is_illegible: bool = False) -> str:
+    """Generate concrete, human-actionable scan verification guidance for a flagged cell/check."""
+    if is_illegible:
+        return (
+            "Cell marked [illegible] due to ink blot, fade, or tight spine gutter. "
+            "Open zoomed crop and full scan; transcribe digit only if unambiguously readable, else retain [illegible]."
+        )
+    rule = str(item.get("rule") or "")
+    diff = item.get("diff")
+    diff_txt = f" (computed - printed = {diff})" if diff is not None else ""
+    if rule == "horizontal_m_plus_f":
+        return (
+            f"Row Males + Females != Total{diff_txt}. "
+            "Check printed Male, Female, and Total digits in this row; if printed figures themselves disagree, confirm as source print error."
+        )
+    if rule == "vertical_tru_total":
+        return (
+            f"Rural + Urban != Total{diff_txt}. "
+            "Verify the stacked Total, Rural, and Urban rows for this geographic unit on the scan."
+        )
+    if rule.startswith("horizontal_pct"):
+        return (
+            f"Percentage distribution sums away from 100%{diff_txt}. "
+            "Inspect decimal/mid-dot digits across the percentage columns in this row."
+        )
+    if rule.startswith("horizontal_"):
+        return (
+            f"Horizontal category breakdown mismatch{diff_txt}. "
+            "Verify constituent category columns against the printed total column across the spread if split across verso/recto."
+        )
+    if rule.startswith("vertical_"):
+        return (
+            f"Vertical column sum mismatch{diff_txt}. "
+            "Inspect the summary/subtotal cell first, then check constituent rows in this column for a 1-digit slip or missing/merged row."
+        )
+    return f"Arithmetic discrepancy on {rule}{diff_txt}; compare extracted cells against original scan."
+
+
+def _write_verification_queue_csv(
+    out_dir: Path,
+    unresolved_failures: list[dict[str, Any]],
+    illegible_items: list[dict[str, Any]],
+) -> Path:
+    """Write complete, uncapped `verification_queue.csv` with actionable reviewer instructions."""
+    q_path = out_dir / "verification_queue.csv"
+    fieldnames = [
+        "item_type",
+        "table_id",
+        "scan_page",
+        "row_index",
+        "col_indices",
+        "row_label",
+        "rule",
+        "printed",
+        "computed",
+        "diff",
+        "verification_instruction",
+        "crop_relpath",
+        "source_page_url",
+    ]
+    rows_out: list[dict[str, Any]] = []
+    for f_item in unresolved_failures:
+        instr = str(f_item.get("verification_instruction") or _build_verification_instruction(f_item))
+        f_item["verification_instruction"] = instr
+        rows_out.append(
+            {
+                "item_type": "math_discrepancy",
+                "table_id": f_item.get("table_id", ""),
+                "scan_page": f_item.get("scan_page", ""),
+                "row_index": f_item.get("row_index", ""),
+                "col_indices": json.dumps(f_item.get("col_indices") or []),
+                "row_label": f_item.get("row_label", ""),
+                "rule": f_item.get("rule", ""),
+                "printed": f_item.get("printed", ""),
+                "computed": f_item.get("computed", ""),
+                "diff": f_item.get("diff", ""),
+                "verification_instruction": instr,
+                "crop_relpath": f_item.get("crop_relpath", ""),
+                "source_page_url": f_item.get("source_page_url", ""),
+            }
+        )
+    for il in illegible_items:
+        instr = _build_verification_instruction(il, is_illegible=True)
+        il["verification_instruction"] = instr
+        rows_out.append(
+            {
+                "item_type": "illegible_cell",
+                "table_id": il.get("table_id", ""),
+                "scan_page": il.get("scan_page", ""),
+                "row_index": il.get("row_index", ""),
+                "col_indices": json.dumps([il.get("col_index")]),
+                "row_label": il.get("row_label", ""),
+                "rule": "physical_illegible",
+                "printed": il.get("raw", ""),
+                "computed": "",
+                "diff": "",
+                "verification_instruction": instr,
+                "crop_relpath": il.get("crop_relpath", ""),
+                "source_page_url": il.get("source_page_url", ""),
+            }
+        )
+    with q_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(rows_out)
+    return q_path
+
+
+def _write_indicator_definitions_jsonl(
+    out_dir: Path,
+    ordered_records: list[dict[str, Any]],
+    assembled_tables: list[dict[str, Any]],
+    table_ids: list[str],
+    ia_id: str,
+) -> Path:
+    """Extract prose methodological notes, flyleaves, and table footnotes into `indicator_definitions.jsonl`."""
+    entries: list[str] = []
+    for rec in ordered_records:
+        sp = int(rec.get("scan_page", 0))
+        ext = rec.get("extraction") if isinstance(rec.get("extraction"), dict) else {}
+        prose = str(ext.get("prose_text") or "").strip()
+        pp = str(ext.get("printed_page_number") or "")
+        surl = str(rec.get("source_page_url") or f"https://archive.org/details/{ia_id}/page/n{sp}")
+        if prose:
+            entries.append(
+                json.dumps(
+                    {
+                        "kind": "page_prose_or_flyleaf",
+                        "ia_id": ia_id,
+                        "scan_page": sp,
+                        "printed_page": pp,
+                        "page_class": str(ext.get("page_class") or ""),
+                        "table_id": None,
+                        "title": str(ext.get("table_title") or ""),
+                        "text": prose,
+                        "source_page_url": surl,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    for tid, tbl in zip(table_ids, assembled_tables, strict=True):
+        scans = [int(p) for p in (tbl.get("source_scan_pages") or [])]
+        sp0 = scans[0] if scans else 0
+        surl = f"https://archive.org/details/{ia_id}/page/n{sp0}" if sp0 else f"https://archive.org/details/{ia_id}"
+        for fn_txt in tbl.get("footnotes") or []:
+            cleaned = str(fn_txt or "").strip()
+            if cleaned:
+                entries.append(
+                    json.dumps(
+                        {
+                            "kind": "table_footnote",
+                            "ia_id": ia_id,
+                            "scan_page": sp0,
+                            "printed_page": str(tbl.get("printed_page_number") or ""),
+                            "page_class": str(tbl.get("page_class") or ""),
+                            "table_id": tid,
+                            "title": str(tbl.get("table_title") or ""),
+                            "text": cleaned,
+                            "source_page_url": surl,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+    out_path = out_dir / "indicator_definitions.jsonl"
+    out_path.write_text(("\n".join(entries) + "\n") if entries else "", encoding="utf-8")
+    return out_path
+
+
 def _write_verification_report_html(
     out_dir: Path,
     volume_meta: dict[str, Any],
@@ -1832,6 +2097,7 @@ def _write_verification_report_html(
             f"<td>{esc(f_item.get('printed'))}</td>"
             f"<td>{esc(f_item.get('computed'))}</td>"
             f"<td>{esc(f_item.get('diff'))}</td>"
+            f"<td><small>{esc(f_item.get('verification_instruction') or '')}</small></td>"
             f"<td>{crop_cell_html(str(f_item.get('crop_relpath') or ''), 'Discrepancy crop')}</td>"
             f"<td><a href='{surl}' target='_blank' rel='noopener'>Verify scan ↗</a></td>"
             "</tr>"
@@ -1948,10 +2214,10 @@ def _write_verification_report_html(
     <tbody>{"".join(err_rows_html) or "<tr><td colspan='9' class='muted'>No confirmed source print errors logged.</td></tr>"}</tbody>
   </table>
 
-  <h2>3. Unresolved Mathematical Discrepancies</h2>
+  <h2>3. Unresolved Mathematical Discrepancies (Full list in <code>verification_queue.csv</code>)</h2>
   <table>
-    <thead><tr><th>Table / Scan</th><th>Location</th><th>Rule</th><th>Printed</th><th>Computed</th><th>Diff</th><th>Zoomed Crop</th><th>Scan</th></tr></thead>
-    <tbody>{"".join(fail_rows_html) or "<tr><td colspan='8' class='muted'>Zero unresolved discrepancies.</td></tr>"}</tbody>
+    <thead><tr><th>Table / Scan</th><th>Location</th><th>Rule</th><th>Printed</th><th>Computed</th><th>Diff</th><th>Reviewer Instruction</th><th>Zoomed Crop</th><th>Scan</th></tr></thead>
+    <tbody>{"".join(fail_rows_html) or "<tr><td colspan='9' class='muted'>Zero unresolved discrepancies.</td></tr>"}</tbody>
   </table>
 
   <h2>4. Illegible Cells Ledger</h2>
@@ -1991,6 +2257,7 @@ def export_volume_release(
     git_commit: str | None = None,
     cross_table_checks: list[dict[str, Any]] | None = None,
     page_continuity_warnings: list[dict[str, Any]] | None = None,
+    paddle_2d_healed: list[dict[str, Any]] | None = None,
     reconcile_fn: Any = None,
 ) -> dict[str, Any]:
     """Export complete scholarly release bundle (CSV, Parquet, DuckDB, SQLite FTS5, Stata, Excel, HTML, 5-layer provenance)."""
@@ -2006,12 +2273,9 @@ def export_volume_release(
     )
     meta = normalize_volume_meta(volume_meta, ia_id=ia_id)
 
-    # Layer 1 & Layers 2-4 (+ independent PaddleOCR-VL-1.8 witness when sidecars exist)
+    # Layer 1 & Layers 2-4
     write_volume_metadata(out_dir, meta)
     pages_jsonl_path = write_pages_jsonl(out_dir, ordered_records, ia_id)
-    paddle_jsonl_path = write_paddle_ocr_jsonl(
-        out_dir, ordered_records, ia_id, paddle_dir=resolved_paddle_dir
-    )
 
     raw_errata: list[dict[str, Any]]
     if errata is not None:
@@ -2253,6 +2517,22 @@ def export_volume_release(
         combined = pa.Table.from_pylist([], schema=TIDY_ARROW_SCHEMA)
     pq.write_table(combined, vol_pq, compression="zstd")
 
+    # Actionable verification queue CSV & structured indicator definitions/footnotes JSONL
+    _write_verification_queue_csv(out_dir, unresolved_failures, illegible_items)
+    _write_indicator_definitions_jsonl(out_dir, ordered_records, assembled_tables, table_ids, ia_id)
+
+    # Segregated multi-format PaddleOCR secondary verification corpus (release/paddle_ocr/)
+    paddle_bundle = export_paddle_corpus(
+        release_dir=out_dir,
+        page_records=ordered_records,
+        assembled_tables=assembled_tables,
+        table_ids=table_ids,
+        tidy_rows_full=all_tidy_rows_full,
+        ia_id=ia_id,
+        volume_meta=meta,
+        paddle_dir=resolved_paddle_dir,
+    )
+
     # Geography crosswalk CSV
     geo_rows = _build_geography_entities(assembled_tables, table_ids, ia_id, meta)
     geo_path = out_dir / "geography_entities.csv"
@@ -2302,6 +2582,7 @@ def export_volume_release(
         "hydrogen_escalated_pages": hydrogen_pages,
         "qwen_escalated_pages": qwen_pages,
         "confirmed_print_errors": len(normalized_errata),
+        "paddle_2d_healed_cells": len(paddle_2d_healed or []),
         "unresolved_discrepancies": len(unresolved_failures),
         "illegible_cells": len(illegible_items),
         "geography_entities": len(geo_rows),
@@ -2313,6 +2594,7 @@ def export_volume_release(
         "spread_warnings": list(spread_warnings or []),
         "page_continuity_warnings": list(page_continuity_warnings or []),
         "cross_table_checks": list(cross_table_checks or []),
+        "paddle_corpus": (paddle_bundle or {}).get("summary"),
     }
     (out_dir / "QA_REPORT.json").write_text(
         json.dumps(qa_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -2349,7 +2631,7 @@ def export_volume_release(
         errata_rows=normalized_errata,
         geo_rows=geo_rows,
         pages_jsonl=pages_jsonl_path,
-        paddle_jsonl=paddle_jsonl_path,
+        paddle_bundle=paddle_bundle,
     )
     _write_volume_sqlite(
         out_path=out_dir / "volume.sqlite",
@@ -2358,7 +2640,7 @@ def export_volume_release(
         errata_rows=normalized_errata,
         geo_rows=geo_rows,
         pages_jsonl=pages_jsonl_path,
-        paddle_jsonl=paddle_jsonl_path,
+        paddle_bundle=paddle_bundle,
     )
     _write_volume_stata_dta(
         out_path=out_dir / "volume_tidy.dta",
@@ -2424,6 +2706,8 @@ def export_volume_release(
         {"name": "volume-full-md", "path": "volume_full.md", "format": "md", "mediatype": "text/markdown"},
         {"name": "volume-reader-html", "path": "volume_reader.html", "format": "html", "mediatype": "text/html"},
         {"name": "errata-ledger", "path": "errata_ledger.csv", "format": "csv", "mediatype": "text/csv"},
+        {"name": "verification-queue", "path": "verification_queue.csv", "format": "csv", "mediatype": "text/csv"},
+        {"name": "indicator-definitions", "path": "indicator_definitions.jsonl", "format": "jsonl", "mediatype": "application/jsonl"},
         {"name": "geography-entities", "path": "geography_entities.csv", "format": "csv", "mediatype": "text/csv"},
         {"name": "verification-report-html", "path": "verification_report.html", "format": "html", "mediatype": "text/html"},
         {"name": "volume-metadata", "path": "volume_metadata.json", "format": "json", "mediatype": "application/json"},
@@ -2433,9 +2717,16 @@ def export_volume_release(
         {"name": "citation-bib", "path": "citation.bib", "format": "bib", "mediatype": "application/x-bibtex"},
         {"name": "ddi-codebook", "path": "ddi_codebook.xml", "format": "xml", "mediatype": "application/xml"},
     ]
-    if paddle_jsonl_path is not None and paddle_jsonl_path.is_file():
-        extra_resources.append(
-            {"name": "paddle-ocr-jsonl", "path": "paddle_ocr.jsonl", "format": "jsonl", "mediatype": "application/jsonl"}
+    if paddle_bundle is not None:
+        extra_resources.extend(
+            [
+                {"name": "paddle-ocr-readme", "path": "paddle_ocr/README.md", "format": "md", "mediatype": "text/markdown"},
+                {"name": "paddle-ocr-pages-jsonl", "path": "paddle_ocr/pages.jsonl", "format": "jsonl", "mediatype": "application/jsonl"},
+                {"name": "paddle-ocr-full-md", "path": "paddle_ocr/full_document.md", "format": "md", "mediatype": "text/markdown"},
+                {"name": "paddle-ocr-tables-parquet", "path": "paddle_ocr/paddle_tables.parquet", "profile": "tabular-data-resource", "format": "parquet", "mediatype": "application/vnd.apache.parquet"},
+                {"name": "paddle-witness-comparison-parquet", "path": "paddle_ocr/witness_comparison.parquet", "profile": "tabular-data-resource", "format": "parquet", "mediatype": "application/vnd.apache.parquet"},
+                {"name": "paddle-witness-comparison-csv", "path": "paddle_ocr/witness_comparison.csv", "format": "csv", "mediatype": "text/csv"},
+            ]
         )
     write_frictionless_datapackage(
         out_dir=out_dir,

@@ -904,7 +904,7 @@ def write_release_readme(
         "",
         "### For Archivists, Librarians & Reproducibility",
         "- **`volume_metadata.json`** (Dublin Core + IA custodial metadata) · **`pages.jsonl`** (per-page SHA-256 image/prompt/schema/output audit trail)",
-        "- **`paddle_ocr.jsonl`** — Independent per-page `PaddleOCR-VL-1.8` raw OCR & pixel `block_bbox` layout witness (when enabled in Stage 1; also loaded into `paddle_ocr` table in DuckDB/SQLite).",
+        "- **`paddle_ocr/`** — Segregated independent `PaddleOCR-VL-1.8` secondary corpus (`pages.jsonl`, `full_document.md`, `tables_html/`, `tables_csv/`, `paddle_tables.parquet`, and cell-level `witness_comparison.parquet`/`.csv`; also loaded into `paddle_ocr`, `paddle_tables`, and `paddle_witness_comparison` in DuckDB/SQLite).",
         "- **`datapackage.json`** (Frictionless) · **`croissant.json`** (MLCommons Croissant 1.0) · **`ddi_codebook.xml`** (DDI-Codebook 2.5)",
         "- **`CITATION.cff`** & **`citation.bib`** · **`QA_REPORT.json`** · **`MANIFEST.sha256`** (verify with `sha256sum -c MANIFEST.sha256`)",
         "",
