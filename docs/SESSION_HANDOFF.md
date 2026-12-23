@@ -25,9 +25,14 @@
   - Tier-2 surgical escalation & Stage-B errata witness: `gemini-3.8-flash` (`--backup flash`, `0` thoughts, `109/110` G1, `88/88` G4, half Hydrogen's cost), `qwen3.8-flash` (`--backup qwen-flash`, `vl_high_resolution_images=True`, `$0.0128–$0.0225` / 6 pp.), `gemini-helium` (`--backup helium`), `gemini-4-hydrogen` (`--backup hydrogen`), or `qwen4-max` (`--backup qwen`, `59/62` G2).
   - Fairly retired for dense tables after verifying `thinking={"type":"disabled"}` (`0` thoughts, `0` truncations): `deepseek-flash` (`G2: 29–50%`, `G4: 85–94%`).
 
-## 2. Immediate Next Gates for the Incoming Session
-1. **Test 1 — Live 20–30 Page Post-Independence PCA / DCHB Gate (`1961 PCA` or `1971 PCA` PDF, `~$0.35–$0.60`):**
-   - Run `uv run oicensus run-volume <doc_id> --pdf <path_to_pca.pdf> --start <S> --end <E> --backup flash -o data/<out_dir> -w 4`.
-   - Stress-test real `censusindia.gov.in` PDF quirks: sideways `90°`-rotated landscape tables inside portrait PDFs (add pre-extraction `90°/270°` orientation auto-rotation & `useDocOrientationClassify` if present), `Location Code` non-additive columns, and 1961/1971/1981 worker category splits (`Categories I–IX`; `Main + Marginal + Non-Workers`). Cross-check 1971 totals against DFI's compiled state dataset if running 1971 PCA.
-2. **Test 2 — 10-Page Hard-Spread Rescue Gate on 1872 Bombay (`--backup flash` vs `--backup helium`, `~$0.35–$0.60`):**
-   - Test `--backup flash` (`gemini-3.8-flash`) vs `--backup helium` on 3 worst remaining spreads (`n0031–32`, `n0135–136`, `n0751–753`) to measure Tier-2 rescue + Stage-B errata corroboration and check whether label-less recto 2D tiling (`133` `spread_warnings`) benefits from a verso horizontal-rule row-count constraint before full-volume re-runs.
+## 2. Mandate for the Incoming Session: Fresh-Eyes Audit From Scratch → Modern Census Samples
+
+> **Anti-Confirmation-Bias Rule for the incoming agent:** Do **not** take Section 1's claims at face value. Audit the repository, code, tests, and `data/bombay_1872_part3/release/` data store **from scratch with skeptical fresh eyes** against actual scans before running new paid extractions.
+
+1. **Phase A (`$0`) — Independent Fresh-Eyes Audit From Scratch:**
+   - Read [`INTENT.md`](../INTENT.md), [`AGENTS.md`](../AGENTS.md), and every module under `src/openindica_census/`, `prompts/`, `schemas/`, `tests/`, and `eval/benchmark.py`.
+   - Independently audit `data/bombay_1872_part3/release/` (`volume.duckdb`, `volume.sqlite`, `volume_tidy.parquet`, `volume_tidy.dta`, `volume_full.md`, `volume_reader.html`, `verification_queue.csv`, `verification_report.html`, `indicator_definitions.jsonl`, and segregated `release/paddle_ocr/`) against actual page scans in `data/bombay_1872_part3/scans/`.
+   - Specifically hunt for silent failure modes, Goodharting risks, schema/provenance gaps, rotated-page (`90°` landscape broadsheet) blind spots in `pdf_client.py` / `paddle_client.py`, non-additive `Location Code` columns, or row-alignment drift on label-less spreads. Fix any confirmed root causes test-first (`$0`).
+2. **Phase B (Capped Live Runs) — Modern / Post-Independence Census Samples (`1951–1981` PCAs & DCHBs):**
+   - Run controlled 15–30 page live samples on modern post-independence Census PDFs (e.g., **1961 Primary Census Abstract**, **1971 / 1981 PCA** cross-checked against Data for India's compiled state totals, **District Census Handbooks**, and/or local post-independence PDFs such as `~/Downloads/52737_1951_APP.pdf`) via `uv run oicensus run-volume <doc_id> --pdf <path.pdf> --start <S> --end <E> --backup flash -o data/<out_dir> -w 4`.
+   - Visually verify extracted cells, `Persons = Males + Females`, `Total = Rural + Urban`, multi-page continuations, JBIG2 warnings, and segregated `release/paddle_ocr/` outputs against the source PDF pages before scaling to full volumes.
