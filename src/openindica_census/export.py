@@ -1846,6 +1846,40 @@ def _write_volume_sqlite(
     return out_path
 
 
+def _load_paddle_table_y_bounds(paddle_dir: Path | None) -> dict[int, tuple[float, float]]:
+    """Extract normalized `(y_top_frac, y_bot_frac)` table bounds per scan page from Paddle sidecars."""
+    bounds: dict[int, tuple[float, float]] = {}
+    if paddle_dir is None or not paddle_dir.is_dir():
+        return bounds
+    for p in paddle_dir.glob("n*.json"):
+        m = re.match(r"^n(\d+)(?:\.paddle)?\.json$", p.name)
+        if not m:
+            continue
+        sp = int(m.group(1))
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        tbs = d.get("table_blocks") or []
+        im_sz = d.get("image_size") or []
+        ph = int(im_sz[1]) if len(im_sz) >= 2 and int(im_sz[1] or 0) > 0 else 0
+        if not tbs or ph <= 0:
+            continue
+        ys_top: list[float] = []
+        ys_bot: list[float] = []
+        for tb in tbs:
+            bb = tb.get("block_bbox") or []
+            if len(bb) >= 4:
+                ys_top.append(float(bb[1]) / ph)
+                ys_bot.append(float(bb[3]) / ph)
+        if ys_top and ys_bot:
+            yt = max(0.02, min(ys_top))
+            yb = min(0.99, max(ys_bot))
+            if yb - yt >= 0.12:
+                bounds[sp] = (yt, yb)
+    return bounds
+
+
 def _ensure_crop_thumbnail(
     out_dir: Path,
     scans_dir: Path | None,
@@ -1857,6 +1891,7 @@ def _ensure_crop_thumbnail(
     existing_relpath: str = "",
     kind: str = "row",
     crop_cache: dict[tuple[int, str], tuple[str, str]] | None = None,
+    table_y_bounds: tuple[float, float] | None = None,
 ) -> tuple[str, str]:
     """Ensure a zoomed crop thumbnail exists under ``out_dir/crops/`` and return (relpath, sha256)."""
     crops_dir = out_dir / "crops"
@@ -1904,12 +1939,7 @@ def _ensure_crop_thumbnail(
             else:
                 r_pos = max(0, row_index or 0)
                 denom = max(1, total_rows)
-                center_y = int(h * (0.22 + 0.72 * ((r_pos + 0.5) / denom)))
                 band_half = max(140, int(h * 0.09))
-                y1 = max(int(h * 0.16), center_y - band_half)
-                y2 = min(h, center_y + band_half)
-                hdr_h = int(h * 0.21)
-
                 x1, x2 = 0, w
                 if kind == "gutter" and n_cols > 0 and col_index is not None:
                     if col_index <= 2:
@@ -1917,7 +1947,24 @@ def _ensure_crop_thumbnail(
                     elif col_index >= max(3, n_cols - 3):
                         x1 = int(w * 0.55)
 
-                hdr_strip = img.crop((x1, 0, x2, hdr_h))
+                if table_y_bounds is not None:
+                    yt_frac, yb_frac = table_y_bounds
+                    yt_px = int(h * yt_frac)
+                    yb_px = int(h * yb_frac)
+                    hdr_box_h = max(int(h * 0.12), min(int(h * 0.24), int((yb_px - yt_px) * 0.27)))
+                    hdr_top = max(0, yt_px - int(h * 0.05))
+                    data_top = min(max(hdr_top + 60, yb_px - 40), yt_px + hdr_box_h)
+                    center_y = int(data_top + max(40, yb_px - data_top) * ((r_pos + 0.5) / denom))
+                    y1 = max(max(0, data_top - int(h * 0.02)), center_y - band_half)
+                    y2 = min(h, center_y + band_half)
+                    hdr_strip = img.crop((x1, hdr_top, x2, data_top))
+                else:
+                    center_y = int(h * (0.22 + 0.72 * ((r_pos + 0.5) / denom)))
+                    y1 = max(int(h * 0.16), center_y - band_half)
+                    y2 = min(h, center_y + band_half)
+                    hdr_h = int(h * 0.21)
+                    hdr_strip = img.crop((x1, 0, x2, hdr_h))
+
                 row_strip = img.crop((x1, y1, x2, max(y1 + 60, y2)))
                 crop_im = Image.new("RGB", (x2 - x1, hdr_strip.height + row_strip.height + 4), (217, 119, 6))
                 crop_im.paste(hdr_strip, (0, 0))
@@ -2384,6 +2431,7 @@ def export_volume_release(
     resolved_paddle_dir = paddle_dir if paddle_dir is not None else (
         out_dir.parent / "pages" / "paddle" if (out_dir.parent / "pages" / "paddle").is_dir() else None
     )
+    paddle_y_bounds = _load_paddle_table_y_bounds(resolved_paddle_dir)
     meta = normalize_volume_meta(volume_meta, ia_id=ia_id)
     item_url = str((meta.get("source") or {}).get("item_url") or "")
     url_by_scan: dict[int, str] = {}
@@ -2460,6 +2508,7 @@ def export_volume_release(
             existing_relpath=norm_er["crop_image_relpath"],
             kind="erratum",
             crop_cache=crop_cache,
+            table_y_bounds=paddle_y_bounds.get(sp or -1),
         )
         if rel:
             norm_er["crop_image_relpath"] = rel
@@ -2483,13 +2532,24 @@ def export_volume_release(
     illegible_items: list[dict[str, Any]] = []
 
     errata_sig_set = {
-        (str(e["scan_page"]), str(e["row_index"]), str(e["rule"]))
+        (
+            str(e["scan_page"]),
+            str(e["row_index"]),
+            str(e["rule"]),
+            tuple(_parse_col_indices(e["col_indices"])),
+        )
         for e in normalized_errata
         if e["row_index"] != "" and e["rule"] != ""
     }
     errata_label_set = {
-        (str(e["scan_page"]), str(e["row_label"]).strip().lower(), str(e["printed_value"]))
+        (
+            str(e["scan_page"]),
+            str(e["row_label"]).strip().lower(),
+            str(e["column_header"]).strip().lower(),
+            str(e["printed_value"]),
+        )
         for e in normalized_errata
+        if str(e["column_header"]).strip() != ""
     }
 
     for tid, tbl in zip(table_ids, assembled_tables, strict=True):
@@ -2609,9 +2669,24 @@ def export_volume_release(
                     if r_obj and r_obj.get("source_row_index") is not None
                     else chk.row_index
                 )
-            if (str(r_sp), str(chk.row_index or ""), str(chk.rule)) in errata_sig_set:
+            chk_col_hdr = (
+                " > ".join(str(x) for x in (tbl_cols[chk.col_indices[0]].get("header_path") or []))
+                if (chk.col_indices and 0 <= chk.col_indices[0] < len(tbl_cols))
+                else ""
+            )
+            if (
+                str(r_sp),
+                str(chk.row_index or ""),
+                str(chk.rule),
+                tuple(int(c) for c in (chk.col_indices or [])),
+            ) in errata_sig_set:
                 continue
-            if (str(r_sp), chk.row_label.strip().lower(), str(chk.printed or "")) in errata_label_set:
+            if (
+                str(r_sp),
+                chk.row_label.strip().lower(),
+                chk_col_hdr.strip().lower(),
+                str(chk.printed or ""),
+            ) in errata_label_set:
                 continue
             crop_rel, _ = _ensure_crop_thumbnail(
                 out_dir=out_dir,
@@ -2623,6 +2698,7 @@ def export_volume_release(
                 n_cols=rep.n_columns,
                 kind="fail",
                 crop_cache=crop_cache,
+                table_y_bounds=paddle_y_bounds.get(r_sp),
             )
             unresolved_failures.append(
                 {
@@ -2673,6 +2749,7 @@ def export_volume_release(
                 n_cols=rep.n_columns,
                 kind="gutter",
                 crop_cache=crop_cache,
+                table_y_bounds=paddle_y_bounds.get(r_sp),
             )
             illegible_items.append(
                 {

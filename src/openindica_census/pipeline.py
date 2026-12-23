@@ -2358,12 +2358,19 @@ def _remap_errata_to_assembled_tables(
     by_scan_src: dict[tuple[int, int], tuple[str, int, dict[str, Any], list[dict[str, Any]]]] = {}
     by_scan_label: dict[tuple[int, str], tuple[str, int, dict[str, Any], list[dict[str, Any]]]] = {}
     table_meta_by_scan: dict[int, tuple[str, list[dict[str, Any]]]] = {}
+    failed_checks_by_tid: dict[str, set[tuple[int | None, str, tuple[int, ...]]]] = {}
 
     for idx, tbl in enumerate(assembled_tables, start=1):
         scans = tbl.get("source_scan_pages") or []
         p_first = int(scans[0]) if scans else start_scan
         tid = str(tbl.get("table_id") or f"{ia_id}_t{idx:03d}_n{p_first:04d}")
         cols = tbl.get("columns") or []
+        rep_tbl = reconcile_table(tbl)
+        failed_checks_by_tid[tid] = {
+            (chk.row_index, str(chk.rule), tuple(int(c) for c in (chk.col_indices or [])))
+            for chk in rep_tbl.checks
+            if chk.status == "fail"
+        }
         for sp in scans:
             table_meta_by_scan[int(sp)] = (tid, cols)
         for r_pos, r in enumerate(tbl.get("rows") or []):
@@ -2374,6 +2381,16 @@ def _remap_errata_to_assembled_tables(
             norm_lbl = normalize_row_label(str(r.get("row_label") or ""))
             if norm_lbl:
                 by_scan_label.setdefault((r_sp, norm_lbl), (tid, r_idx, r, cols))
+            if r.get("recto_source_scan_page") is not None:
+                recto_sp = int(r["recto_source_scan_page"])
+                recto_ri = int(
+                    r["recto_source_row_index"]
+                    if r.get("recto_source_row_index") is not None
+                    else src_ri
+                )
+                by_scan_src.setdefault((recto_sp, recto_ri), (tid, r_idx, r, cols))
+                if norm_lbl:
+                    by_scan_label.setdefault((recto_sp, norm_lbl), (tid, r_idx, r, cols))
 
     remapped: list[dict[str, Any]] = []
     for raw_e in raw_errata:
@@ -2405,6 +2422,24 @@ def _remap_errata_to_assembled_tables(
         elif sp_int is not None and sp_int in table_meta_by_scan:
             tid, _ = table_meta_by_scan[sp_int]
             e["table_id"] = tid
+
+        e_tid = str(e.get("table_id") or "")
+        e_ri = int(e["row_index"]) if e.get("row_index") not in (None, "") else None
+        e_rule = str(e.get("rule") or "")
+        raw_ci = e.get("col_indices")
+        if isinstance(raw_ci, (list, tuple)):
+            e_cols = tuple(int(c) for c in raw_ci)
+        else:
+            e_cols = ()
+        if (
+            e_tid in failed_checks_by_tid
+            and e_ri is not None
+            and e_rule
+            and e_cols
+            and (e_ri, e_rule, e_cols) not in failed_checks_by_tid[e_tid]
+        ):
+            # Prune stale Stage-1 errata that no longer fail post-stitch reconciliation (or were healed)
+            continue
         remapped.append(e)
     return remapped
 

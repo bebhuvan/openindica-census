@@ -303,6 +303,10 @@ def parse_census_number(
         return ParsedCell(raw=raw, value=None, is_not_applicable=True, footnote_marker=fn_marker)
 
     s_clean = s_no_fn.replace("·", ".").replace("−", "-").strip()
+    if re.match(r"^-?\d{1,3}(?:\.\d{3})+,\d{2,3}$", s_clean):
+        # Typographical period printed in place of a thousands comma before another comma
+        # (e.g. `38.116,082` on 1981 PCA p. 21 West Bengal Non-workers).
+        s_clean = s_clean.replace(".", ",")
 
     if is_area_aga:
         m_aga = A_G_A_RE.match(s_clean)
@@ -531,6 +535,14 @@ def detect_literacy_breakdown_groups(
     return groups
 
 
+_NON_EXHAUSTIVE_POP_SUBSET_RE = re.compile(
+    r"\b(?:scheduled\s+castes?|scheduled\s+tribes?|s\.?\s*c\.?|s\.?\s*t\.?|"
+    r"houseless|institutional|disabled|infirm|blind|deaf|dumb|lepers?|idiots?|insane|"
+    r"municipal\s+income|municipal\s+expenditure|gross\s+municipal|income|expenditure|taxation)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_total_top_token(tok: str) -> bool:
     return tok in _TOTAL_TOP_GROUPS or tok.startswith(("population of all ", "total population"))
 
@@ -599,6 +611,8 @@ def detect_cross_religion_groups(columns: list[dict[str, Any]]) -> list[tuple[in
                 o_top = ohp[pref_len]
                 if _is_total_top_token(o_top) or o_top.startswith("total "):
                     continue
+                if _NON_EXHAUSTIVE_POP_SUBSET_RE.search(o_top):
+                    continue
                 o_sub = tuple(_norm_sub_segment(x) for x in ohp[pref_len + 1 :])
                 if o_sub == tot_sub:
                     exact_parts.append(j)
@@ -621,6 +635,8 @@ def detect_cross_religion_groups(columns: list[dict[str, Any]]) -> list[tuple[in
                             continue
                         o_top = ohp[pref_len]
                         if _is_total_top_token(o_top) or o_top.startswith("total "):
+                            continue
+                        if _NON_EXHAUSTIVE_POP_SUBSET_RE.search(o_top):
                             continue
                         if _canonical_leaf_metric(ohp[-1]) == tot_metric:
                             bucket = _norm_sub_segment(ohp[-2])
@@ -993,11 +1009,11 @@ def _is_grand_total_row(row: dict[str, Any]) -> bool:
 def _tru_sector_token(row: dict[str, Any]) -> str | None:
     """Return `'total'`, `'rural'`, or `'urban'` for post-independence PCA T/R/U sector rows."""
     lbl = _strip_label_dots(str(row.get("row_label") or "")).lower().strip()
-    if lbl in ("total", "t") or lbl.endswith(" total"):
+    if lbl in ("total", "t") or lbl.endswith(" total") or re.search(r"[\s.)\]—–\-]t$", lbl):
         return "total"
-    if lbl in ("rural", "r") or lbl.endswith(" rural"):
+    if lbl in ("rural", "r") or lbl.endswith(" rural") or re.search(r"[\s.)\]—–\-]r$", lbl):
         return "rural"
-    if lbl in ("urban", "u") or lbl.endswith(" urban"):
+    if lbl in ("urban", "u") or lbl.endswith(" urban") or re.search(r"[\s.)\]—–\-]u$", lbl):
         return "urban"
     return None
 
@@ -1102,15 +1118,16 @@ def _row_span_value(p_cells: list[ParsedCell], start: int, end: int) -> tuple[fl
 def _is_top_down_table(
     rows: list[dict[str, Any]],
 ) -> bool:
-    """Return True if summary `subtotal` rows appear BEFORE their `group_path`-matched children."""
+    """Return True if summary header rows appear BEFORE their `group_path`-matched non-T/R/U children."""
     non_sec = [r for r in rows if r.get("row_type") != "section_header"]
     if len(non_sec) < 2:
         return False
     for idx, r in enumerate(non_sec):
-        if r.get("row_type") == "subtotal":
+        if r.get("row_type") in ("subtotal", "total", "grand_total"):
             sub_lbl = _norm_geo(str(r.get("row_label") or ""))
-            if not sub_lbl:
+            if not sub_lbl or sub_lbl in ("total", "subtotal", "grandtotal"):
                 continue
+            matched_children: list[dict[str, Any]] = []
             for nxt in non_sec[idx + 1 :]:
                 n_type = nxt.get("row_type")
                 if n_type in ("subtotal", "total", "grand_total"):
@@ -1118,7 +1135,11 @@ def _is_top_down_table(
                 if n_type == "data":
                     gps = {_norm_geo(str(g)) for g in (nxt.get("group_path") or [])}
                     if sub_lbl in gps:
-                        return True
+                        matched_children.append(nxt)
+            if matched_children and not any(
+                _tru_sector_token(ch) in ("rural", "urban") for ch in matched_children
+            ):
+                return True
     return False
 
 
@@ -1213,6 +1234,14 @@ def _check_group_sum(
             )
             continue
         if tot_cell.value is None or any(pc.value is None for pc in col_cells):
+            continue
+        if (
+            tot_cell.value != 0.0
+            and len(col_cells) >= 2
+            and all(not pc.raw.strip() for pc in col_cells)
+        ):
+            # Parent-only summary attribute (e.g., 1931 Total number printed only on the State/Zone
+            # summary row while all child category cells are structurally blank "").
             continue
         comp = sum(pc.value for pc in col_cells)  # type: ignore[misc]
         ctol = _col_tol(tol, is_currency_col, [c_idx], [*col_cells, tot_cell])
@@ -1486,14 +1515,14 @@ def _run_vertical_checks(
     if not non_sec_positions:
         return
 
-    # Top-down tables (e.g. 1951 Table B-II where subtotal precedes its group_path children)
+    # Top-down tables (e.g. 1951 Table B-II / Annexure II where summary row precedes group_path children)
     if _is_top_down_table(rows):
         for idx, pos in enumerate(non_sec_positions):
             r = rows[pos]
-            if r.get("row_type") != "subtotal":
+            if r.get("row_type") not in ("subtotal", "total", "grand_total"):
                 continue
             sub_lbl = _norm_geo(str(r.get("row_label") or ""))
-            if not sub_lbl:
+            if not sub_lbl or sub_lbl in ("total", "subtotal", "grandtotal"):
                 continue
             children: list[int] = []
             for n_pos in non_sec_positions[idx + 1 :]:
@@ -1504,7 +1533,9 @@ def _run_vertical_checks(
                     gps = {_norm_geo(str(g)) for g in (nr.get("group_path") or [])}
                     if sub_lbl in gps:
                         children.append(n_pos)
-            if children:
+            if children and not any(
+                _tru_sector_token(rows[c_pos]) in ("rural", "urban") for c_pos in children
+            ):
                 _check_group_sum(
                     checks=checks,
                     rule_name="vertical_group_subtotal",
@@ -1595,20 +1626,39 @@ def _run_vertical_checks(
                 pending_r.append(p_rur)
                 pending_u.append(p_urb)
             elif rtype in ("subtotal", "total", "grand_total") and pending_t:
-                for d_list, s_pos in ((pending_t, p_tot), (pending_r, p_rur), (pending_u, p_urb)):
-                    _check_group_sum(
-                        checks=checks,
-                        rule_name="vertical_group_subtotal",
-                        data_positions=d_list,
-                        summary_pos=s_pos,
-                        rows=rows,
-                        row_idx_by_pos=row_idx_by_pos,
-                        parsed_by_pos=parsed_by_pos,
-                        columns=columns,
-                        skip_col=skip_col,
-                        is_currency_col=is_currency_col,
-                        tol=tol,
-                    )
+                raw_sum_lbl = re.sub(
+                    r"\b(?:district|state|union\s+territory|tehsil|taluka?|total|sub-?total|grand\s+total|rural|urban|[tru])\b",
+                    "",
+                    str(rows[p_tot].get("row_label") or ""),
+                    flags=re.IGNORECASE,
+                )
+                sum_gkey = _group_key(rows[p_tot]) or _norm_geo(raw_sum_lbl)
+                if sum_gkey:
+                    matched_idx = [
+                        i
+                        for i, pt in enumerate(pending_t)
+                        if _group_key(rows[pt]) == sum_gkey
+                    ]
+                else:
+                    matched_idx = list(range(len(pending_t)))
+                if len(matched_idx) >= 2:
+                    m_t = [pending_t[i] for i in matched_idx]
+                    m_r = [pending_r[i] for i in matched_idx]
+                    m_u = [pending_u[i] for i in matched_idx]
+                    for d_list, s_pos in ((m_t, p_tot), (m_r, p_rur), (m_u, p_urb)):
+                        _check_group_sum(
+                            checks=checks,
+                            rule_name="vertical_group_subtotal",
+                            data_positions=d_list,
+                            summary_pos=s_pos,
+                            rows=rows,
+                            row_idx_by_pos=row_idx_by_pos,
+                            parsed_by_pos=parsed_by_pos,
+                            columns=columns,
+                            skip_col=skip_col,
+                            is_currency_col=is_currency_col,
+                            tol=tol,
+                        )
                 pending_t, pending_r, pending_u = [], [], []
 
     # Walk remaining rows for group subtotals, sex-stratified totals, and grand totals

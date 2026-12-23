@@ -492,12 +492,31 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
 
     vp = _parse_int_token(verso.get("printed_page_number"))
     rp = _parse_int_token(recto.get("printed_page_number"))
+    # Physical codex bookbinding invariant: odd printed page N (>=3) and even page N+1 are on opposite
+    # sides (front and back) of the SAME physical leaf and can never form a facing spread; allow `1 -> 2`
+    # only for 1-indexed standalone appendices where recto is genuinely label-less and columns advance.
+    if (
+        vp is not None
+        and rp is not None
+        and vp % 2 == 1
+        and rp == vp + 1
+        and (
+            vp >= 3
+            or r_empty_lbl < 0.80
+            or (v_last_col is not None and r_first_col is not None and r_first_col <= v_last_col)
+        )
+    ):
+        return False
+    if v_last_col is not None and r_first_col is not None and r_first_col <= v_last_col:
+        return False
     page_continues = vp is not None and rp is not None and vp % 2 == 0 and rp == vp + 1
 
-    # Multi-spread wide tables (e.g., 55-col No. II.A/II.B where spread 2's verso starts at col 29)
-    # often get tagged recto_right on the verso too, and alternating-sex versos naturally have ~40-50%
-    # non-empty labels; allow pairing ONLY when strong structural verso+recto cues hold.
+    # Multi-spread wide tables (e.g., 55-col No. II.A/II.B where spread 2's verso starts at col 29,
+    # or 1981 PCA where right-margin guide labels repeat State names on every 3rd recto row)
+    # often get tagged recto_right on the verso too; allow pairing ONLY when strong structural cues hold.
     if v_tagged_recto:
+        if page_continues and col_continues:
+            return True
         return (
             v_nonempty_lbl >= 0.35
             and r_empty_lbl >= 0.80
@@ -511,11 +530,11 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
         strong_struct_recto = (
             (r_empty_lbl >= 0.85 and v_nonempty_lbl >= 0.75)
             or (
-                v_first_col in (1, 2, None)
+                v_first_col in (1, 2, 3, 4, None)
                 and r_first_col is not None
-                and r_first_col >= 10
+                and r_first_col >= 5
                 and col_continues
-                and (r_empty_lbl >= 0.40 or title_matches)
+                and (r_empty_lbl >= 0.40 or title_matches or page_continues)
             )
         )
         if not strong_struct_recto:
@@ -739,6 +758,23 @@ def _align_verso_recto_data(
 
     anchor_pairs = _align_anchors_dp(v_anc, r_anc, len(v_data), len(r_data), v_data, r_data)
     if not anchor_pairs:
+        # Check spine-populated 1-to-1 alignment when auxiliary left-only rows (e.g. 1961 `(a)` area rows)
+        # leave trailing gutter-facing verso columns blank while recto has the exact populated row count.
+        if len(v_data) > len(r_data):
+            max_v_cells = max((len(r.get("cells") or []) for r in v_data), default=0)
+            tail_w = min(3, max(1, max_v_cells - 1))
+            if max_v_cells >= 2:
+                gutter_active = [
+                    i
+                    for i, r in enumerate(v_data)
+                    if any(str(c).strip() for c in (r.get("cells") or [])[max_v_cells - tail_w :])
+                ]
+                if len(gutter_active) == len(r_data):
+                    aligned_g: list[dict[str, Any] | None] = [None] * len(v_data)
+                    for r_pos, v_pos in enumerate(gutter_active):
+                        aligned_g[v_pos] = r_data[r_pos]
+                    return aligned_g
+
         warnings.append(
             f"Facing spread row-count mismatch: verso has {len(v_data)} data/total rows, "
             f"recto has {len(r_data)}; no summary anchors aligned, padded missing rows."

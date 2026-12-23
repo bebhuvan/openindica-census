@@ -643,3 +643,291 @@ def test_local_pdf_urls_healed_ledger_ddi_and_stitched_crop_coords(tmp_path: Pat
     with Image.open(rel / alpha_item["crop_relpath"]) as cim:
         px = cim.convert("RGB").getpixel((cim.width // 2, int(cim.height * 0.65)))
     assert px[1] > px[0] + 50, f"Crop sampled wrong Y region (expected green top, got RGB={px})"
+
+
+def test_parent_only_summary_cols_errata_col_isolation_and_stale_errata_pruning(
+    tmp_path: Path,
+) -> None:
+    """Regression test for 1951 multi-era discoveries:
+    1. Top-down tables must check `row_type in ('subtotal', 'total', 'grand_total')` header blocks,
+       while skipping parent-only summary columns whose child cells are 100% blank `""` (no bogus `0.0` fails).
+    2. An erratum on column A of `(scan_page, row_index, rule)` must NOT suppress an unresolved
+       math failure on column B of the same row from `verification_queue.csv`.
+    3. `_remap_errata_to_assembled_tables` must prune stale Stage-1 errata that no longer fail reconciliation.
+    """
+    from openindica_census.export import export_volume_release
+    from openindica_census.pipeline import _remap_errata_to_assembled_tables
+
+    tbl = {
+        "page_class": "statistical_table_single",
+        "printed_page_number": "234",
+        "table_title": "ANNEXURE II — Livelihood Classes 1951 & 1931",
+        "is_facing_spread_half": "none",
+        "prose_text": "",
+        "source_scan_pages": [241],
+        "columns": [
+            {"col_index": 0, "printed_col_num": 2, "header_path": ["1951 Census", "Total number"]},
+            {"col_index": 1, "printed_col_num": 4, "header_path": ["1951 Census", "Self-supporting"]},
+            {"col_index": 2, "printed_col_num": 7, "header_path": ["1931 Census", "Total number"]},
+        ],
+        "rows": [
+            {
+                "row_index": 0,
+                "source_scan_page": 241,
+                "source_row_index": 0,
+                "row_type": "total",
+                "group_path": ["EAST INDIA"],
+                "row_label": "EAST INDIA",
+                # col 0 has genuine OCR discrepancy (1000 vs 600+500=1100), col 1 has confirmed print err (300 vs 198),
+                # col 2 is a 1931 parent-only summary attribute (69,726,495) with blank "" children!
+                "cells": ["1,000", "300", "69,726,495"],
+            },
+            {
+                "row_index": 1,
+                "source_scan_page": 241,
+                "source_row_index": 1,
+                "row_type": "data",
+                "group_path": ["EAST INDIA"],
+                "row_label": "LIVELIHOOD CLASS I",
+                "cells": ["600", "120", ""],
+            },
+            {
+                "row_index": 2,
+                "source_scan_page": 241,
+                "source_row_index": 2,
+                "row_type": "data",
+                "group_path": ["EAST INDIA"],
+                "row_label": "Do. II",
+                "cells": ["500", "78", ""],
+            },
+        ],
+        "footnotes": [],
+    }
+
+    rep = reconcile_table(tbl)
+    col2_checks = [c for c in rep.checks if c.col_indices == [2]]
+    assert col2_checks == [], f"Parent-only blank-child summary col should not fail against 0.0: {col2_checks}"
+    failed_cols = sorted(c.col_indices[0] for c in rep.checks if c.status == "fail")
+    assert failed_cols == [0, 1], f"Top-down `row_type='total'` block should check cols 0 and 1: {rep.checks}"
+
+    raw_errata = [
+        {
+            "scan_page": 241,
+            "printed_page": "234",
+            "row_index": 0,
+            "source_row_index": 0,
+            "row_label": "EAST INDIA",
+            "col_indices": [1],
+            "column_header": "1951 Census > Self-supporting",
+            "rule": "vertical_group_subtotal",
+            "printed_value": 300.0,
+            "expected_value": 198.0,
+            "diff": -102.0,
+            "classification": "confirmed_source_print_error",
+            "evidence": "Corroborated +102 print error on col 1",
+            "source_page_url": "https://censusindia.gov.in/nada/index.php/catalog/28409#page=241",
+        },
+        {
+            "scan_page": 241,
+            "printed_page": "234",
+            "row_index": 0,
+            "source_row_index": 0,
+            "row_label": "EAST INDIA",
+            "col_indices": [2],
+            "column_header": "1931 Census > Total number",
+            "rule": "vertical_group_subtotal",
+            "printed_value": 69726495.0,
+            "expected_value": 0.0,
+            "diff": -69726495.0,
+            "classification": "confirmed_source_print_error",
+            "evidence": "Stale bogus 0.0 erratum from blank children",
+            "source_page_url": "https://censusindia.gov.in/nada/index.php/catalog/28409#page=241",
+        },
+    ]
+
+    remapped = _remap_errata_to_assembled_tables(
+        raw_errata, [tbl], ia_id="census_1951", start_scan=241
+    )
+    assert len(remapped) == 1
+    assert remapped[0]["col_indices"] == [1]
+
+    out_rel = tmp_path / "release"
+    qa = export_volume_release(
+        ia_id="census_1951",
+        ordered_records=[
+            {
+                "ia_id": "census_1951",
+                "scan_page": 241,
+                "source_page_url": "https://censusindia.gov.in/nada/index.php/catalog/28409#page=241",
+                "extraction": tbl,
+            }
+        ],
+        assembled_tables=[tbl],
+        out_dir=out_rel,
+        volume_meta={
+            "source": {
+                "identifier": "census_1951",
+                "item_url": "https://censusindia.gov.in/nada/index.php/catalog/28409",
+            }
+        },
+        errata=remapped,
+    )
+    assert qa["confirmed_print_errors"] == 1
+    assert qa["unresolved_discrepancies"] == 1, (
+        "Erratum on col [1] must not suppress unresolved failure on col [0]!"
+    )
+
+
+def test_pca_non_exhaustive_headers_codex_parity_tru_topdown_and_gutter_alignment() -> None:
+    """Regression test for 1961 & 1981 Union PCA discoveries:
+    1. `detect_cross_religion_groups` must NOT sum non-exhaustive PCA indicators
+       (`Scheduled Castes + Scheduled Tribes + Literate & educated persons`) or financial columns
+       (`Gross Municipal Income`) against `Total Population`, while still matching real religion partitions.
+    2. Top-down State `T/R/U` header triples (`ASSAM`, `BIHAR`) must NOT roll up the *preceding*
+       State's districts backwards in `vertical_group_subtotal`.
+    3. `parse_census_number` must parse period-before-comma thousands typos (`38.116,082` -> `38116082.0`).
+    4. `can_pair_facing_spread` must reject odd->even overleaf pairs (`(5)` + `(6)`) and accept
+       even->odd spreads (`(4)` + `(5)`, `(18)` + `(19)`) with `v_first_col=4` or right-margin labels.
+    5. `pair_facing_spread` must align recto `T/R/U` rows 1-to-1 onto spine-populated verso rows
+       when auxiliary `(a)` area rows leave trailing verso gutter columns blank.
+    """
+    from openindica_census.reconcile import detect_cross_religion_groups
+    from openindica_census.stitch import can_pair_facing_spread, stitch_facing_spread
+
+    # 1. Non-exhaustive PCA columns vs real religion partition
+    pca_cols = [
+        {"col_index": 0, "header_path": ["Total Population", "Persons"]},
+        {"col_index": 1, "header_path": ["Scheduled Castes", "Persons"]},
+        {"col_index": 2, "header_path": ["Scheduled Tribes", "Persons"]},
+        {"col_index": 3, "header_path": ["Literate & educated persons", "Persons"]},
+    ]
+    assert detect_cross_religion_groups(pca_cols) == []
+
+    town_cols = [
+        {"col_index": 0, "header_path": ["Total Population", "Males"]},
+        {"col_index": 1, "header_path": ["Christians", "Males"]},
+        {"col_index": 2, "header_path": ["Others", "Males"]},
+        {"col_index": 3, "header_path": ["Gross Municipal Income", "Males"]},
+    ]
+    assert detect_cross_religion_groups(town_cols) == []
+
+    rel_cols = [
+        {"col_index": 0, "header_path": ["Total Population", "Persons"]},
+        {"col_index": 1, "header_path": ["Hindus", "Persons"]},
+        {"col_index": 2, "header_path": ["Muslims", "Persons"]},
+        {"col_index": 3, "header_path": ["Christians", "Persons"]},
+    ]
+    assert detect_cross_religion_groups(rel_cols) == [(0, [1, 2, 3])]
+
+    # 2. Top-down State T/R/U header must not sum preceding State's districts backwards
+    tru_tbl = {
+        "columns": [{"col_index": 0, "header_path": ["Total Population", "Persons"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["ASSAM"], "row_label": "9 Khasi T", "cells": ["100"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["ASSAM"], "row_label": "9 Khasi R", "cells": ["80"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["ASSAM"], "row_label": "9 Khasi U", "cells": ["20"]},
+            {"row_index": 3, "row_type": "subtotal", "group_path": ["BIHAR"], "row_label": "BIHAR T", "cells": ["5000"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["BIHAR"], "row_label": "BIHAR R", "cells": ["4500"]},
+            {"row_index": 5, "row_type": "data", "group_path": ["BIHAR"], "row_label": "BIHAR U", "cells": ["500"]},
+        ],
+    }
+    rep_tru = reconcile_table(tru_tbl)
+    assert rep_tru.failed == 0, f"BIHAR T must not sum ASSAM districts backwards: {rep_tru.checks}"
+    assert rep_tru.passed == 2
+
+    # 3. Period-before-comma thousands separator typo (`38.116,082` on 1981 West Bengal)
+    pc_wb = parse_census_number("38.116,082")
+    assert pc_wb.value == 38116082.0
+
+    # 4. Codex parity law: (4)+(5) and (18)+(19) pair; (5)+(6) overleaf NEVER pairs
+    p4 = {
+        "page_class": "statistical_table_single",
+        "is_facing_spread_half": "none",
+        "printed_page_number": "( 4 )",
+        "table_title": "UNION PRIMARY",
+        "columns": [{"col_index": 0, "printed_col_num": "4", "header_path": ["Area"]}],
+        "rows": [{"row_index": 0, "row_type": "data", "row_label": "Total", "cells": ["100"]}],
+    }
+    p5 = {
+        "page_class": "statistical_table_spread_verso",
+        "is_facing_spread_half": "verso_left",
+        "printed_page_number": "( 5 )",
+        "table_title": "CENSUS ABSTRACT",
+        "columns": [{"col_index": 0, "printed_col_num": "7", "header_path": ["Persons"]}],
+        "rows": [{"row_index": 0, "row_type": "data", "row_label": "INDIA", "cells": ["500"]}],
+    }
+    p6 = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "( 6 )",
+        "table_title": "UNION PRIMARY",
+        "columns": [{"col_index": 0, "printed_col_num": "13", "header_path": ["Workers"]}],
+        "rows": [{"row_index": 0, "row_type": "data", "row_label": "", "cells": ["200"]}],
+    }
+    assert can_pair_facing_spread(p4, p5) is True
+    assert can_pair_facing_spread(p5, p6) is False
+
+    p18 = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "( 18 )",
+        "table_title": "UNION PRIMARY",
+        "columns": [{"col_index": 0, "printed_col_num": "13", "header_path": ["Workers"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "row_label": "Total", "cells": ["300"]},
+            {"row_index": 1, "row_type": "data", "row_label": "Rural", "cells": ["200"]},
+            {"row_index": 2, "row_type": "data", "row_label": "Urban", "cells": ["100"]},
+        ],
+    }
+    p19 = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "( 19 )",
+        "table_title": "CENSUS ABSTRACT",
+        "columns": [{"col_index": 0, "printed_col_num": "16", "header_path": ["Cultivators"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "row_label": "16 Rajasthan", "cells": ["150"]},
+            {"row_index": 1, "row_type": "data", "row_label": "", "cells": ["120"]},
+            {"row_index": 2, "row_type": "data", "row_label": "", "cells": ["30"]},
+        ],
+    }
+    assert can_pair_facing_spread(p18, p19) is True
+
+    # 5. Gutter-populated row alignment when auxiliary (a) rows leave trailing verso cols blank
+    verso_61 = {
+        "page_class": "statistical_table_single",
+        "printed_page_number": "14",
+        "table_title": "UNION PRIMARY",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "3", "header_path": ["Area"]},
+            {"col_index": 1, "printed_col_num": "6", "header_path": ["Total Population", "Persons"]},
+            {"col_index": 2, "printed_col_num": "7", "header_path": ["Total Population", "Males"]},
+            {"col_index": 3, "printed_col_num": "8", "header_path": ["Total Population", "Females"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "row_label": "9 Khasi T", "cells": ["(a) 5,546", "462", "240", "222"]},
+            {"row_index": 1, "row_type": "data", "row_label": "9 Khasi R", "cells": ["(b) 5,554", "354", "180", "174"]},
+            {"row_index": 2, "row_type": "data", "row_label": "9 Khasi U", "cells": ["5,543", "108", "60", "48"]},
+            {"row_index": 3, "row_type": "data", "row_label": "9 Khasi U", "cells": ["11", "", "", ""]},
+            {"row_index": 4, "row_type": "data", "row_label": "BIHAR T", "cells": ["(a) 67,196", "46455", "23301", "23154"]},
+        ],
+    }
+    recto_61 = {
+        "page_class": "statistical_table_spread_recto",
+        "printed_page_number": "15",
+        "table_title": "CENSUS ABSTRACTS",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "9", "header_path": ["Scheduled Castes", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "row_label": "", "cells": ["415"]},
+            {"row_index": 1, "row_type": "data", "row_label": "", "cells": ["261"]},
+            {"row_index": 2, "row_type": "data", "row_label": "", "cells": ["154"]},
+            {"row_index": 3, "row_type": "data", "row_label": "", "cells": ["6536875"]},
+        ],
+    }
+    stitched_61, _ = stitch_facing_spread(verso_61, recto_61)
+    assert stitched_61["rows"][3]["cells"][-1] == ""
+    assert stitched_61["rows"][4]["cells"][-1] == "6536875"
+
+
