@@ -1238,10 +1238,12 @@ def _write_volume_excel(
                 col_idx_val = int(col.get("col_index", c_idx))
                 raw_cell = str(raw_cells[c_idx]) if c_idx < len(raw_cells) else ""
                 tr = tidy_lookup.get((r_idx, col_idx_val)) or tidy_lookup.get((r_idx, c_idx))
+                is_int_col = is_integer_count_column(col)
                 pc = parse_census_number(
                     raw_cell,
                     is_currency=is_currency_column(col),
                     is_area_aga=is_area_aga_column(col),
+                    is_integer_count=is_int_col,
                 )
                 excel_col = n_stub + c_idx + 1
                 cell = ws.cell(row=excel_row, column=excel_col)
@@ -1254,7 +1256,9 @@ def _write_volume_excel(
                     and not _is_straddled_cell(pc, raw_cell)
                     and not getattr(pc, "currency_unit", None)
                 ):
-                    if float(pc.value).is_integer() and "·" not in raw_cell and "." not in raw_cell:
+                    if float(pc.value).is_integer() and (
+                        is_int_col or ("·" not in raw_cell and "." not in raw_cell)
+                    ):
                         cell.value = int(pc.value)
                         cell.number_format = "#,##0"
                     else:
@@ -1917,9 +1921,11 @@ def _ensure_crop_thumbnail(
         return "", ""
 
     bucket = f"{kind}_r{row_index}" if row_index is not None else f"{kind}_g{col_index or 0}"
-    if kind == "gutter" and n_cols > 0 and col_index is not None:
-        side = "left" if col_index <= max(2, n_cols // 4) else ("right" if col_index >= (n_cols * 3) // 4 else "center")
+    if kind == "gutter" and n_cols >= 8 and col_index is not None:
+        side = "left" if col_index <= 1 else ("right" if col_index >= n_cols - 2 else "center")
         bucket = f"gutter_{side}_r{row_index if row_index is not None else 'all'}"
+    elif kind == "gutter":
+        bucket = f"gutter_full_r{row_index if row_index is not None else 'all'}"
 
     cache_key = (int(scan_page), bucket)
     if crop_cache is not None and cache_key in crop_cache:
@@ -1943,16 +1949,35 @@ def _ensure_crop_thumbnail(
                 denom = max(1, total_rows)
                 band_half = max(140, int(h * 0.09))
                 x1, x2 = 0, w
-                if kind == "gutter" and n_cols > 0 and col_index is not None:
-                    if col_index <= 2:
-                        x2 = int(w * 0.45)
-                    elif col_index >= max(3, n_cols - 3):
-                        x1 = int(w * 0.55)
+                if kind == "gutter" and n_cols >= 8 and col_index is not None:
+                    if col_index <= 1:
+                        x2 = int(w * 0.52)
+                    elif col_index >= n_cols - 2:
+                        x1 = int(w * 0.48)
 
                 if table_y_bounds is not None:
+                    import numpy as np
+
                     yt_frac, yb_frac = table_y_bounds
                     yt_px = int(h * yt_frac)
                     yb_px = int(h * yb_frac)
+                    # Trim trailing low-contrast bleed-through / empty bottom margin from yb_px
+                    gray_arr = np.asarray(img.convert("L"))
+                    x_lo, x_hi = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
+                    if yb_px > yt_px + 80:
+                        bg_val = float(np.percentile(gray_arr[yt_px:yb_px, x_lo:x_hi], 75))
+                        ink_thr = max(40.0, bg_val - 50.0)
+                        dark_mask = gray_arr[:, x_lo:x_hi] < ink_thr
+                        min_px = max(8, int(w * 0.006))
+                        min_span = int(w * 0.15)
+                        last_real_y = -1
+                        for yy in range(yb_px - 1, max(yt_px + 40, int(h * 0.22)) - 1, -1):
+                            xs = np.where(dark_mask[yy])[0]
+                            if xs.size >= min_px and (int(xs[-1]) - int(xs[0])) > min_span:
+                                last_real_y = yy
+                                break
+                        if last_real_y > yt_px + 60:
+                            yb_px = min(yb_px, last_real_y + int(h * 0.015))
                     hdr_box_h = max(int(h * 0.08), min(int(h * 0.14), int((yb_px - yt_px) * 0.14)))
                     hdr_top = max(0, yt_px - int(h * 0.05))
                     data_top = min(max(hdr_top + 60, yb_px - 40), yt_px + hdr_box_h)
@@ -2690,14 +2715,26 @@ def export_volume_release(
                 str(chk.printed or ""),
             ) in errata_label_set:
                 continue
+            verso_col_cnt = sum(1 for c in tbl_cols if c.get("spread_half") != "recto")
+            recto_col_cnt = len(tbl_cols) - verso_col_cnt
+            raw_fail_ci = chk.col_indices[0] if chk.col_indices else None
+            if all_recto and recto_col_cnt > 0 and raw_fail_ci is not None:
+                local_fail_ci: int | None = max(0, raw_fail_ci - verso_col_cnt)
+                local_fail_ncols = recto_col_cnt
+            elif recto_col_cnt > 0 and raw_fail_ci is not None and raw_fail_ci < verso_col_cnt:
+                local_fail_ci = int(tbl_cols[raw_fail_ci].get("source_col_index", raw_fail_ci))
+                local_fail_ncols = max(1, verso_col_cnt)
+            else:
+                local_fail_ci = raw_fail_ci
+                local_fail_ncols = rep.n_columns
             crop_rel, _ = _ensure_crop_thumbnail(
                 out_dir=out_dir,
                 scans_dir=resolved_scans_dir,
                 scan_page=r_sp,
                 row_index=crop_ri,
                 total_rows=page_row_count_by_scan.get(r_sp, max(1, len(tbl.get("rows") or []))),
-                col_index=chk.col_indices[0] if chk.col_indices else None,
-                n_cols=rep.n_columns,
+                col_index=local_fail_ci,
+                n_cols=local_fail_ncols,
                 kind="fail",
                 crop_cache=crop_cache,
                 table_y_bounds=paddle_y_bounds.get(r_sp),
@@ -2741,14 +2778,25 @@ def export_volume_release(
                     if r_obj and r_obj.get("source_row_index") is not None
                     else r_idx
                 )
+            verso_col_cnt_ill = sum(1 for c in tbl_cols if c.get("spread_half") != "recto")
+            recto_col_cnt_ill = len(tbl_cols) - verso_col_cnt_ill
+            if is_recto_ill and recto_col_cnt_ill > 0:
+                local_ill_ci = max(0, c_idx - verso_col_cnt_ill)
+                local_ill_ncols = recto_col_cnt_ill
+            elif recto_col_cnt_ill > 0 and c_idx < verso_col_cnt_ill:
+                local_ill_ci = int(tbl_cols[c_idx].get("source_col_index", c_idx))
+                local_ill_ncols = max(1, verso_col_cnt_ill)
+            else:
+                local_ill_ci = c_idx
+                local_ill_ncols = rep.n_columns
             crop_rel, _ = _ensure_crop_thumbnail(
                 out_dir=out_dir,
                 scans_dir=resolved_scans_dir,
                 scan_page=r_sp,
                 row_index=crop_ri,
                 total_rows=page_row_count_by_scan.get(r_sp, max(1, len(tbl.get("rows") or []))),
-                col_index=c_idx,
-                n_cols=rep.n_columns,
+                col_index=local_ill_ci,
+                n_cols=local_ill_ncols,
                 kind="gutter",
                 crop_cache=crop_cache,
                 table_y_bounds=paddle_y_bounds.get(r_sp),

@@ -849,12 +849,28 @@ def _repair_gutter_straddled_headers(
     if len(v_last_hp) == 3 and len(r0_hp) == 2:
         v_top_stem = _norm_header_seg(v_last_hp[0]).split()[0][:5]
         r_top_stem = _norm_header_seg(r0_hp[0]).split()[0][:5]
+        r0_top_norm = _norm_header_seg(r0_hp[0])
         if v_top_stem and len(v_top_stem) >= 4 and v_top_stem == r_top_stem:
-            r0_top_norm = _norm_header_seg(r0_hp[0])
             for rc in r_cols:
                 rc_hp = [str(x).strip() for x in (rc.get("header_path") or []) if str(x).strip()]
                 if len(rc_hp) == 2 and _norm_header_seg(rc_hp[0]) == r0_top_norm:
                     rc["header_path"] = [v_last_hp[0], v_last_hp[1], rc_hp[1]]
+                else:
+                    break
+        elif re.search(
+            r"\b(?:number\s+per|per\s+cent|percentage|proportion)\s*$",
+            v_last_hp[1],
+            re.IGNORECASE,
+        ) and re.match(
+            r"^(?:(?:100|1,?000|10,?000)\s+of\s+)?(?:general\s+|total\s+)?population(?:\s+census)?$",
+            r0_hp[0],
+            re.IGNORECASE,
+        ):
+            merged_mid = f"{v_last_hp[1]} {r0_hp[0]}".strip()
+            for rc in r_cols:
+                rc_hp = [str(x).strip() for x in (rc.get("header_path") or []) if str(x).strip()]
+                if len(rc_hp) == 2 and _norm_header_seg(rc_hp[0]) == r0_top_norm:
+                    rc["header_path"] = [v_last_hp[0], merged_mid, rc_hp[1]]
                 else:
                     break
 

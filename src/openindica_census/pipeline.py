@@ -668,8 +668,13 @@ def _recover_illegible_cells(
                     continue
                 cand_val = str(m_cells[mc_i]).strip()
                 if cand_val and "[illegible]" not in cand_val.lower():
+                    old_raw = str(w_cells[tbl_ci])
+                    base_fail_before = reconcile_table(working).failed
                     w_cells[tbl_ci] = cand_val
-                    _stamp_healed_col(work_r, tbl_ci, spec.crop_image_path)
+                    if reconcile_table(working).failed > base_fail_before:
+                        w_cells[tbl_ci] = old_raw
+                    else:
+                        _stamp_healed_col(work_r, tbl_ci, spec.crop_image_path, old_val=old_raw)
 
     # 1. Recover left / right edge gutters using `_w3000` zoomed gutter + header context
     if left_rows:
@@ -916,9 +921,10 @@ def _surgical_row_crop_retry(
                     continue
                 if 0 <= tbl_ci < len(w_cells) and mc_i < len(m_cells):
                     new_val = str(m_cells[mc_i]).strip()
-                    if new_val and new_val != str(w_cells[tbl_ci]).strip():
+                    old_raw = str(w_cells[tbl_ci]).strip()
+                    if new_val and new_val != old_raw:
                         w_cells[tbl_ci] = new_val
-                        _stamp_healed_col(work_r, tbl_ci, spec.crop_image_path)
+                        _stamp_healed_col(work_r, tbl_ci, spec.crop_image_path, old_val=old_raw)
                         changed = True
 
         if changed:
@@ -1759,12 +1765,20 @@ def _apply_safe_crop_diff_edits(
             is_int_cnt = is_integer_count_column(col_meta)
             cv = str(c_cells[c_idx]).strip()
             ov = str(orig_cells[lci]).strip() if lci < len(orig_cells) else ""
-            cv_num = parse_census_number(
+            cv_pc = parse_census_number(
                 cv, is_currency=is_curr, is_area_aga=is_aga, is_integer_count=is_int_cnt
-            ).value
-            ov_num = parse_census_number(
+            )
+            ov_pc = parse_census_number(
                 ov, is_currency=is_curr, is_area_aga=is_aga, is_integer_count=is_int_cnt
-            ).value
+            )
+            if (ov_pc.footnote_marker or "").lower() == "(a)" and (
+                cv_pc.footnote_marker or ""
+            ).lower() != "(a)":
+                # Never overwrite a Surveyor General `(a)` area figure with a State Survey `(b)` figure
+                agreed_all = False
+                continue
+            cv_num = cv_pc.value
+            ov_num = ov_pc.value
             if cv_num is None:
                 agreed_all = False
                 continue
@@ -1892,6 +1906,29 @@ def _check_has_orthogonal_cell_ambiguity(chk: Any, all_checks: list[Any]) -> boo
             and (live_cols & o_cols)
             and abs(abs(float(chk.diff)) - abs(float(ochk.diff))) <= 1e-4
         ):
+            return True
+    return False
+
+
+def _paddle_corroborates_printed_value(
+    paddle_dir: Path | None,
+    scan_page: int | None,
+    printed_val: float | None,
+) -> bool:
+    """Return True if PaddleOCR sidecar on `scan_page` independently extracted a cell equal to `printed_val`."""
+    if paddle_dir is None or scan_page is None or printed_val is None:
+        return False
+    pres = load_paddle_sidecar(paddle_sidecar_path(paddle_dir, int(scan_page)))
+    if pres is None or not pres.markdown_text:
+        return False
+    import re
+
+    for cell_txt in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", pres.markdown_text, flags=re.IGNORECASE | re.DOTALL):
+        clean_txt = re.sub(r"<[^>]+>", " ", cell_txt).strip()
+        if not clean_txt:
+            continue
+        pc = parse_census_number(clean_txt)
+        if pc.value is not None and not pc.is_nil and abs(pc.value - float(printed_val)) <= 1e-4:
             return True
     return False
 
@@ -2438,7 +2475,7 @@ def _verify_errata_with_zoomed_crops(
                                 schema_name="census_table_v1",
                             )
                             _save_raw_payload(raw_dir, r_sp, e_tag, res_e, crop_prov)
-                            with _get_page_lock(r_sp):
+                            with commit_lock, _get_page_lock(r_sp):
                                 _append_crop_once(prec, spec.to_dict())
                                 prec["cost_usd"] = round(
                                     float(prec.get("cost_usd", 0.0)) + res_e.cost_usd, 6
@@ -2534,7 +2571,7 @@ def _verify_errata_with_zoomed_crops(
                                     json_schema=schema,
                                 )
                             _save_raw_payload(raw_dir, r_sp, ind_tag, res_ind, crop_prov)
-                            with _get_page_lock(r_sp):
+                            with commit_lock, _get_page_lock(r_sp):
                                 _append_crop_once(prec, spec.to_dict())
                                 prec["cost_usd"] = round(
                                     float(prec.get("cost_usd", 0.0)) + res_ind.cost_usd, 6
@@ -2608,6 +2645,18 @@ def _verify_errata_with_zoomed_crops(
             p_rec = primary_pl["page_rec"]
             p_ext = primary_pl["page_ext"]
 
+            # On 1-bit JBIG2 PDFs (`jbig2_detected=True`), lossy bi-tonal stencils & stray specks
+            # (`49,909 -> 49,900`, `l 42,770 -> 142,770`) corrupt the bitmap seen by all OCR models;
+            # keep unhealed JBIG2 discrepancies in `verification_queue.csv` rather than blaming the printer.
+            meta_path = pages_dir.parent / "volume_metadata.json"
+            if meta_path.is_file():
+                try:
+                    vm = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if bool((vm.get("source") or {}).get("jbig2_detected")):
+                        return
+                except (OSError, ValueError):
+                    pass
+
             err_row = _format_erratum_row_label(r_obj, chk.row_label)
             col_hdr = _format_erratum_col_header(cols, chk.col_indices)
             err_entry = {
@@ -2637,7 +2686,7 @@ def _verify_errata_with_zoomed_crops(
                     or f"https://archive.org/details/{ia_id}/page/n{p_sp}"
                 ),
             }
-            with _get_page_lock(p_sp):
+            with commit_lock, _get_page_lock(p_sp):
                 existing_errs = p_rec.setdefault("confirmed_errata", [])
                 err_sig = (p_sp, p_ri, chk.rule, tuple(chk.col_indices))
                 if not any(
@@ -2811,6 +2860,9 @@ def _remap_errata_to_assembled_tables(
     assembled_tables: list[dict[str, Any]],
     ia_id: str,
     start_scan: int,
+    *,
+    jbig2_detected: bool = False,
+    paddle_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Map Stage 1 per-page errata onto stitched `table_id` and post-stitch `row_index`."""
     # Build (scan_page, source_row_index) -> (table_id, post_row_index, row_dict, cols)
@@ -2899,6 +2951,9 @@ def _remap_errata_to_assembled_tables(
         ):
             # Prune stale Stage-1 errata that no longer fail post-stitch reconciliation (or were healed)
             continue
+        if jbig2_detected:
+            # Per `jbig2_warning`, never auto-promote 1-bit JBIG2 discrepancies to confirmed print errors
+            continue
         remapped.append(e)
     return remapped
 
@@ -2975,8 +3030,14 @@ def assemble_volume(
     raw_errata: list[dict[str, Any]] = []
     for rec in normalized_records:
         raw_errata.extend(rec.get("confirmed_errata") or [])
+    is_jbig2_vol = bool(((volume_meta or {}).get("source") or {}).get("jbig2_detected"))
     remapped_errata = _remap_errata_to_assembled_tables(
-        raw_errata, assembled_tables, ia_id=ia_id, start_scan=start_scan
+        raw_errata,
+        assembled_tables,
+        ia_id=ia_id,
+        start_scan=start_scan,
+        jbig2_detected=is_jbig2_vol,
+        paddle_dir=paddle_sidecars_dir,
     )
 
     from openindica_census.prompts import get_git_commit

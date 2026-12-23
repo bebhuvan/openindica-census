@@ -1182,6 +1182,35 @@ def _row_span_value(p_cells: list[ParsedCell], start: int, end: int) -> tuple[fl
     return sum(vals), False
 
 
+def _top_down_header_label(
+    r: dict[str, Any],
+    tru_col_idx: int | None = None,
+) -> str:
+    """Return normalized block label if `r` can head a top-down block (summary or populated unnumbered self-grouped header)."""
+    raw_lbl = str(r.get("row_label") or "").strip()
+    if not raw_lbl or _LEADING_NUM_RE.match(raw_lbl):
+        return ""
+    sub_lbl = _norm_geo(raw_lbl)
+    if not sub_lbl or sub_lbl in ("total", "subtotal", "grandtotal", "do"):
+        return ""
+    if _tru_sector_token(r, tru_col_idx):
+        return ""
+    rtype = r.get("row_type")
+    if rtype in ("subtotal", "total", "grand_total"):
+        return sub_lbl
+    if rtype == "data":
+        cells = r.get("cells") or []
+        has_numeric_payload = any(
+            str(c).strip() and not NIL_RE.match(str(c).strip()) for c in cells
+        )
+        if not has_numeric_payload:
+            return ""
+        gps = {_norm_geo(str(g)) for g in (r.get("group_path") or [])}
+        if sub_lbl in gps:
+            return sub_lbl
+    return ""
+
+
 def _is_top_down_table(
     rows: list[dict[str, Any]],
     tru_col_idx: int | None = None,
@@ -1190,24 +1219,40 @@ def _is_top_down_table(
     non_sec = [r for r in rows if r.get("row_type") != "section_header"]
     if len(non_sec) < 2:
         return False
+    explicit_summaries = [
+        r for r in non_sec if r.get("row_type") in ("subtotal", "total", "grand_total")
+    ]
+    if any(_is_total_label(sr) for sr in explicit_summaries):
+        return False
+    allow_data_headers = len(explicit_summaries) == 0
     for idx, r in enumerate(non_sec):
-        if r.get("row_type") in ("subtotal", "total", "grand_total"):
-            sub_lbl = _norm_geo(str(r.get("row_label") or ""))
-            if not sub_lbl or sub_lbl in ("total", "subtotal", "grandtotal"):
-                continue
-            matched_children: list[dict[str, Any]] = []
-            for nxt in non_sec[idx + 1 :]:
-                n_type = nxt.get("row_type")
-                if n_type in ("subtotal", "total", "grand_total"):
-                    break
-                if n_type == "data":
-                    gps = {_norm_geo(str(g)) for g in (nxt.get("group_path") or [])}
-                    if sub_lbl in gps:
-                        matched_children.append(nxt)
-            if matched_children and not any(
-                _tru_sector_token(ch, tru_col_idx) in ("rural", "urban") for ch in matched_children
-            ):
-                return True
+        is_explicit_sum = r.get("row_type") in ("subtotal", "total", "grand_total")
+        if not is_explicit_sum and not allow_data_headers:
+            continue
+        sub_lbl = _top_down_header_label(r, tru_col_idx)
+        if not sub_lbl:
+            continue
+        matched_children: list[dict[str, Any]] = []
+        has_trailing_group_total = False
+        for nxt in non_sec[idx + 1 :]:
+            n_type = nxt.get("row_type")
+            if n_type in ("subtotal", "total", "grand_total"):
+                has_trailing_group_total = _is_total_label(nxt)
+                break
+            nxt_hdr = _top_down_header_label(nxt, tru_col_idx)
+            if nxt_hdr and nxt_hdr != sub_lbl:
+                break
+            if n_type == "data":
+                gps = {_norm_geo(str(g)) for g in (nxt.get("group_path") or [])}
+                if sub_lbl in gps and _norm_geo(str(nxt.get("row_label") or "")) != sub_lbl:
+                    matched_children.append(nxt)
+        if has_trailing_group_total:
+            continue
+        min_children = 1 if is_explicit_sum else 2
+        if len(matched_children) >= min_children and not any(
+            _tru_sector_token(ch, tru_col_idx) in ("rural", "urban") for ch in matched_children
+        ):
+            return True
     return False
 
 
@@ -1590,21 +1635,30 @@ def _run_vertical_checks(
     if _is_top_down_table(rows, tru_col_idx):
         for idx, pos in enumerate(non_sec_positions):
             r = rows[pos]
-            if r.get("row_type") not in ("subtotal", "total", "grand_total"):
+            sub_lbl = _top_down_header_label(r, tru_col_idx)
+            if not sub_lbl:
                 continue
-            sub_lbl = _norm_geo(str(r.get("row_label") or ""))
-            if not sub_lbl or sub_lbl in ("total", "subtotal", "grandtotal"):
-                continue
+            is_explicit_sum = r.get("row_type") in ("subtotal", "total", "grand_total")
             children: list[int] = []
+            has_trailing_group_total = False
             for n_pos in non_sec_positions[idx + 1 :]:
                 nr = rows[n_pos]
                 if nr.get("row_type") in ("subtotal", "total", "grand_total"):
+                    n_gps = {_norm_geo(str(g)) for g in (nr.get("group_path") or [])}
+                    if sub_lbl in n_gps and _is_total_label(nr):
+                        has_trailing_group_total = True
+                    break
+                nxt_hdr = _top_down_header_label(nr, tru_col_idx)
+                if nxt_hdr and nxt_hdr != sub_lbl:
                     break
                 if nr.get("row_type") == "data":
                     gps = {_norm_geo(str(g)) for g in (nr.get("group_path") or [])}
-                    if sub_lbl in gps:
+                    if sub_lbl in gps and _norm_geo(str(nr.get("row_label") or "")) != sub_lbl:
                         children.append(n_pos)
-            if children and not any(
+            if has_trailing_group_total:
+                continue
+            min_children = 1 if is_explicit_sum else 2
+            if len(children) >= min_children and not any(
                 _tru_sector_token(rows[c_pos], tru_col_idx) in ("rural", "urban")
                 for c_pos in children
             ):
@@ -2401,7 +2455,12 @@ def reconcile_cross_tables(
                         continue
                     rel = _norm_religion(hp[0])
                     age = _norm_age_bucket(hp[-1])
-                    pc = parse_census_number(str(cells[ci]))
+                    pc = parse_census_number(
+                        str(cells[ci]),
+                        is_currency=is_currency_column(col),
+                        is_area_aga=is_area_aga_column(col),
+                        is_integer_count=is_integer_count_column(col),
+                    )
                     age_count.setdefault((geo, sex, rel), {})[age] = (pc, t_lbl, ci)
 
             elif kind == "age_pct" and sex:
@@ -2424,7 +2483,12 @@ def reconcile_cross_tables(
                     metric = _canonical_leaf_metric(hp[2])
                     if metric not in ("num_persons", "num_literate"):
                         continue
-                    pc = parse_census_number(str(cells[ci]))
+                    pc = parse_census_number(
+                        str(cells[ci]),
+                        is_currency=is_currency_column(col),
+                        is_area_aga=is_area_aga_column(col),
+                        is_integer_count=is_integer_count_column(col),
+                    )
                     slot = lit_count.setdefault((geo, sex, rel, age), {})
                     slot["persons" if metric == "num_persons" else "literate"] = (pc, t_lbl)
 

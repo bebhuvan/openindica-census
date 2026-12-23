@@ -1194,6 +1194,169 @@ def test_layer3_stitched_recto_and_stage_b_blind_witness_crop_healing(
     assert _map_crop_cols_to_table(wide_cols, sliced_crop_cols, hint_cols=[12, 13, 14]) == [10, 11, 12, 13, 14, 15, 16]
 
 
+def test_verifier_audit_fixes_topdown_datatype_ab_guard_jbig2_and_crop_bounds(
+    tmp_path: Path,
+) -> None:
+    """Regression test for the 5 defects caught by the Independent Skeptical Verifier:
+    1. Top-down State/Zone summary rows mis-tagged `row_type='data'` (`Travancore-Cochin`) are checked
+       when their normalized `row_label` matches the `group_path` of >=2 following non-T/R/U child rows.
+    2. Spine-straddling `['1931', 'Number per', ...]` -> `['Population', 'Earners']` repairs recto header
+       to include `'Number per'` so per-10,000 rate columns are not summed vertically.
+    3. `_apply_safe_crop_diff_edits` never overwrites a cell carrying footnote `(a)` with a `(b)`/unmarked value.
+    4. When `jbig2_detected=True`, errata corroboration requires 3rd-family PaddleOCR sidecar confirmation
+       of the printed summary figure (`302` retained; uncorroborated `49,900` pruned).
+    5. `_ensure_crop_thumbnail` trims low-contrast reverse-side bleed-through below the real table body,
+       and `_write_volume_excel` parses period-for-comma integer count columns identically to Parquet/DuckDB.
+    """
+    import numpy as np
+    import openpyxl
+    from PIL import Image
+
+    from openindica_census.export import _ensure_crop_thumbnail, _write_volume_excel
+    from openindica_census.pipeline import (
+        _apply_safe_crop_diff_edits,
+        _remap_errata_to_assembled_tables,
+    )
+    from openindica_census.stitch import stitch_facing_spread
+
+    # 1 & 2. Top-down `row_type='data'` summary row + spine-straddling `Number per` rate header
+    verso_51 = {
+        "page_class": "statistical_table_spread_verso",
+        "printed_page_number": "244",
+        "table_title": "ANNEXURE II",
+        "is_facing_spread_half": "verso_left",
+        "source_scan_pages": [251],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["1951 Census", "Total number"]},
+            {"col_index": 1, "printed_col_num": "8", "header_path": ["1931", "Number per", "Total classified population"]},
+        ],
+        "rows": [
+            # Mis-tagged row_type="data" on Travancore-Cochin with +100,000 error (9,380,425 vs 9,280,425)
+            {"row_index": 0, "row_type": "data", "group_path": ["Travancore-Cochin"], "row_label": "Travancore-Cochin", "cells": ["9,380,425", "3,714"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["Travancore-Cochin"], "row_label": "LIVELIHOOD CLASS I", "cells": ["5,000,000", "2,000"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["Travancore-Cochin"], "row_label": "Do. II", "cells": ["4,280,425", "1,720"]},
+        ],
+        "footnotes": [],
+    }
+    recto_51 = {
+        "page_class": "statistical_table_spread_recto",
+        "printed_page_number": "245",
+        "table_title": "ANNEXURE II",
+        "is_facing_spread_half": "recto_right",
+        "source_scan_pages": [252],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "9", "header_path": ["Population", "Earners"]},
+            {"col_index": 1, "printed_col_num": "13", "header_path": ["Active Workers", "1951 Census", "Secondary of Self-supporting"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "", "cells": ["2,943", "302"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["1,500", "200"]},
+            {"row_index": 2, "row_type": "data", "group_path": [], "row_label": "", "cells": ["1,490", "192"]},
+        ],
+        "footnotes": [],
+    }
+    stitched_51, _ = stitch_facing_spread(verso_51, recto_51)
+    assert is_non_additive_column(stitched_51["columns"][2]), (
+        f"Recto col 'Population > Earners' should inherit 'Number per': {stitched_51['columns'][2]}"
+    )
+    rep_51 = reconcile_table(stitched_51)
+    failed_cols_51 = sorted(c.col_indices[0] for c in rep_51.checks if c.status == "fail")
+    assert failed_cols_51 == [0, 3], (
+        f"Should catch Travancore-Cochin col 0 (+100k) and col 3 (302 vs 392) while skipping rate cols 1 & 2: {rep_51.checks}"
+    )
+
+    # 3. Never overwrite `(a)` Surveyor General cell with `(b)` figure in `_apply_safe_crop_diff_edits`
+    orig_row_a = {"row_index": 2, "row_type": "data", "row_label": "18 Warangal T", "cells": ["T", "(a) 4,988"]}
+    plan_a = {
+        "local_cols": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "3", "header_path": ["Area in Sq. miles"]},
+        ],
+        "local_col_indices": [1],
+        "pos_list": [0],
+        "target_local_ridxs": [2],
+        "page_rows_by_idx": {2: orig_row_a},
+        "page_pos_by_ridx": {2: 0},
+    }
+    crop_tbl_b = {
+        "columns": plan_a["local_cols"],
+        "rows": [{"row_index": 0, "row_type": "data", "row_label": "18 Warangal T", "cells": ["T", "(b) 4,956"]}],
+    }
+    agreed_a, has_diffs_a, pending_a = _apply_safe_crop_diff_edits(plan_a, crop_tbl_b, "crops/test.png")
+    assert agreed_a is False and has_diffs_a is False and pending_a == []
+
+    # 4. JBIG2 guard: `jbig2_detected=True` routes unhealed discrepancies to verification_queue (0 false errata),
+    # while non-JBIG2 camera scans (`jbig2_detected=False`) retain corroborated print errors.
+    cand_errata = [
+        {"scan_page": 251, "row_index": 0, "source_row_index": 0, "row_label": "Travancore-Cochin", "col_indices": [0], "rule": "vertical_group_subtotal", "printed_value": 9380425.0, "expected_value": 9280425.0, "diff": -100000.0, "classification": "confirmed_source_print_error"},
+        {"scan_page": 252, "row_index": 0, "source_row_index": 0, "row_label": "Travancore-Cochin", "col_indices": [3], "rule": "vertical_group_subtotal", "printed_value": 302.0, "expected_value": 392.0, "diff": 90.0, "classification": "confirmed_source_print_error"},
+    ]
+    assert _remap_errata_to_assembled_tables(
+        cand_errata, [stitched_51], ia_id="c1951", start_scan=251, jbig2_detected=True
+    ) == []
+    assert len(
+        _remap_errata_to_assembled_tables(
+            cand_errata, [stitched_51], ia_id="c1951", start_scan=251, jbig2_detected=False
+        )
+    ) == 2
+
+    # 5a. Bleed-through Y-trimming in `_ensure_crop_thumbnail`
+    scans_bt = tmp_path / "scans"
+    scans_bt.mkdir()
+    arr = np.full((2000, 1400, 3), 210, dtype=np.uint8)
+    # Dark real printed table rows from y=320..1200 (with green marker near y=1120 for row 18 of 20)
+    for r_i in range(20):
+        yy = 360 + r_i * 42
+        arr[yy : yy + 10, 180:1220] = (30, 30, 30)
+    arr[1100:1150, 180:1220] = (10, 140, 20)  # Dark green marker at real bottom rows!
+    # Faint bleed-through from y=1250..1840 (gray=185, only 25 darker than 210 paper!)
+    arr[1300:1820, 180:1220] = (185, 185, 185)
+    Image.fromarray(arr).save(scans_bt / "n0086.jpg", quality=92)
+
+    out_rel = tmp_path / "rel"
+    rel_p, _ = _ensure_crop_thumbnail(
+        out_dir=out_rel,
+        scans_dir=scans_bt,
+        scan_page=86,
+        row_index=18,
+        total_rows=20,
+        col_index=3,
+        n_cols=6,
+        kind="gutter",
+        table_y_bounds=(0.16, 0.92),
+    )
+    with Image.open(out_rel / rel_p) as cim:
+        c_arr = np.asarray(cim.convert("RGB"))
+        # Crop must retain full width (not slice right half) and capture the dark-green real row 18!
+        green_dominance = (c_arr[:, :, 1].astype(int) - c_arr[:, :, 0].astype(int)).max()
+        assert green_dominance > 60, f"Bleed-through inflated yb_px and missed real row 18 (max G-R={green_dominance})"
+
+    # 5b. Excel `is_integer_count` parity for period-for-comma thousands (`55.157` -> `55157`)
+    xlsx_path = tmp_path / "test_vol.xlsx"
+    xl_tbl = {
+        "columns": [
+            {"col_index": 0, "printed_col_num": "7", "header_path": ["Total Population", "Persons"]},
+            {"col_index": 1, "printed_col_num": "4", "header_path": ["Area in Km2"]},
+        ],
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "INDIA", "cells": ["55.157", "55.157"]}],
+    }
+    m_entry = {"table_id": "t001", "scan_pages": [1], "printed_pages": "1", "table_title": "T", "columns": 2, "rows": 1, "checks_passed": 0, "checks_failed": 0, "pass_rate": None, "status": "unchecked", "illegible_count": 0}
+    _write_volume_excel(
+        xlsx_path,
+        volume_meta={},
+        qa_report={},
+        tables_manifest=[m_entry],
+        errata_rows=[],
+        geo_rows=[],
+        table_export_items=[{"table_id": "t001", "table": xl_tbl, "manifest_entry": m_entry, "tidy_rows_full": []}],
+    )
+    wb = openpyxl.load_workbook(xlsx_path)
+    ws = wb[wb.sheetnames[-1]]
+    vals = [ws.cell(row=r, column=c).value for r in range(1, ws.max_row + 1) for c in range(1, ws.max_column + 1)]
+    assert 55157 in vals and 55.157 in vals, f"Expected integer 55157 for Persons and float 55.157 for Area: {vals}"
+
+
+
 
 
 
