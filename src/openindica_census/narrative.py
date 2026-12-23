@@ -61,6 +61,39 @@ def _render_markdown_table(table: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _build_source_url_map(
+    ordered_records: list[dict[str, Any]],
+    ia_id: str,
+    item_url: str = "",
+) -> dict[int, str]:
+    url_map: dict[int, str] = {}
+    for rec in ordered_records:
+        sp = int(rec.get("scan_page", 0))
+        u = str(
+            rec.get("source_page_url")
+            or (rec.get("image_provenance") or {}).get("source_page_url")
+            or ""
+        ).strip()
+        if u:
+            url_map[sp] = u
+        elif item_url and "archive.org" not in item_url:
+            url_map[sp] = f"{item_url}#page={sp}"
+    return url_map
+
+
+def _lookup_scan_url(
+    scan_page: int,
+    ia_id: str,
+    url_map: dict[int, str],
+    item_url: str = "",
+) -> str:
+    if scan_page in url_map:
+        return url_map[scan_page]
+    if item_url and "archive.org" not in item_url:
+        return f"{item_url}#page={scan_page}"
+    return f"https://archive.org/details/{ia_id}/page/n{scan_page}"
+
+
 def _format_scan_anchor_and_link(
     ia_id: str,
     scan_page: int,
@@ -121,6 +154,8 @@ def build_volume_narrative_md(
     rights = meta["rights"]
 
     ordered = sorted(ordered_records, key=lambda r: int(r.get("scan_page", 0)))
+    item_url = str(src.get("item_url") or "")
+    url_map = _build_source_url_map(ordered, ia_id, item_url)
     scan_to_manifest = _build_scan_to_manifest_map(tables_manifest)
     emitted_table_ids: set[str] = set()
 
@@ -270,7 +305,7 @@ def build_volume_narrative_md(
                 emitted_table_ids.add(tid)
                 all_scan_pages = [int(p) for p in (manifest_entry.get("scan_pages") or [scan_page])]
                 scan_links = ", ".join(
-                    f"[n{sp:04d}](https://archive.org/details/{ia_id}/page/n{sp})"
+                    f"[n{sp:04d}]({_lookup_scan_url(sp, ia_id, url_map, item_url)})"
                     for sp in all_scan_pages
                 )
                 pp_str = str(manifest_entry.get("printed_pages") or printed_page or "-").strip() or "-"
@@ -360,6 +395,8 @@ def build_volume_full_md(
     rights = meta["rights"]
 
     ordered = sorted(ordered_records, key=lambda r: int(r.get("scan_page", 0)))
+    item_url = str(src.get("item_url") or "")
+    url_map = _build_source_url_map(ordered, ia_id, item_url)
     scan_to_manifest = _build_scan_to_manifest_map(tables_manifest)
     tables_by_id = _build_table_lookup(assembled_tables, tables_manifest)
     emitted_table_ids: set[str] = set()
@@ -453,7 +490,7 @@ def build_volume_full_md(
                 full_tbl = tables_by_id.get(tid) or ext
                 all_scan_pages = [int(p) for p in (manifest_entry.get("scan_pages") or [scan_page])]
                 scan_links = ", ".join(
-                    f"[n{sp:04d}](https://archive.org/details/{ia_id}/page/n{sp})"
+                    f"[n{sp:04d}]({_lookup_scan_url(sp, ia_id, url_map, item_url)})"
                     for sp in all_scan_pages
                 )
                 pp_str = str(manifest_entry.get("printed_pages") or printed_page or "-").strip() or "-"
@@ -618,6 +655,8 @@ def build_volume_reader_html(
     esc = html_lib.escape
 
     ordered = sorted(ordered_records, key=lambda r: int(r.get("scan_page", 0)))
+    item_url = str(src.get("item_url") or "")
+    url_map = _build_source_url_map(ordered, ia_id, item_url)
     scan_to_manifest = _build_scan_to_manifest_map(tables_manifest)
     tables_by_id = _build_table_lookup(assembled_tables, tables_manifest)
     emitted_table_ids: set[str] = set()
@@ -689,7 +728,7 @@ def build_volume_reader_html(
             ttitle = str(manifest_entry.get("table_title") or table_title or tid).strip() or tid
             all_scans = [int(p) for p in (manifest_entry.get("scan_pages") or [scan_page])]
             scan_links = " ".join(
-                f'<a href="https://archive.org/details/{esc(ia_id)}/page/n{sp}" target="_blank" rel="noopener">n{sp:04d}</a>'
+                f'<a href="{esc(_lookup_scan_url(sp, ia_id, url_map, item_url))}" target="_blank" rel="noopener">n{sp:04d}</a>'
                 for sp in all_scans
             )
             pp_str = str(manifest_entry.get("printed_pages") or printed_page or "-").strip() or "-"

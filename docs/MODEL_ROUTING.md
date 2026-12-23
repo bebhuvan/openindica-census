@@ -1,6 +1,6 @@
 # OpenIndica-Census — Empirical Model Routing & Knob Guide
 
-> **Last Updated:** 2026-12-23  
+> **Last Updated:** 2026-12-23 *(Phase A audit: `G2 band2x` overlap caveat added)*  
 > **Golden Set:** [`eval/golden_set.json`](../eval/golden_set.json) (6 stratified multi-era documents: 1872 dense 56×9 facing spread, 1872 14-column Victorian mid-dot `%` table with ink blot, 1891 wrapped inset table with ditto marks `,,`, 1951 DLI bi-tonal Economic Table B-II, 1872 DLI narrative prose, and 1941 DLI barcode slip)  
 > **Harness & Scorer:** [`eval/benchmark.py`](../eval/benchmark.py) (`probe`, `run`, `score`)
 
@@ -8,22 +8,22 @@
 
 ## 1. Golden Benchmark Scorecard (140+ Controlled Live Runs Across 24 Configs)
 
-| Config / Model | Provider & Cost | `G1` 1872 56×9 *(110 max; 109 = exact w/ 1872 print err)* | `G1` Hard Cells (`k61`, `b246`, `p213`) | `G2` 1872 14-col `%` *(62 rows; 74r w/ 2× overlap)* | `G3` 1891 Inset *(3 subtotals)* | `G4` 1951 Table B-II *(88 checks)* | `G5` 1872 Prose *(6 markers)* | `G6` 1941 Slip | Avg Latency | Cost (6 pp.) |
+| Config / Model | Provider & Cost | `G1` 1872 56×9 *(110 max; 109 = exact w/ 1872 print err)* | `G1` Hard Cells (`k61`, `b246`, `p213`) | `G2` 1872 14-col `%` *(62 rows; 74r = pre-fix +12-row seam dup)* | `G3` 1891 Inset *(3 subtotals)* | `G4` 1951 Table B-II *(88 checks)* | `G5` 1872 Prose *(6 markers)* | `G6` 1941 Slip | Avg Latency | Cost (6 pp.) |
 |---|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
 | **`muse-ember-1.1`** (`minimal`, 1×) | Meta API (\$0.07/\$0.35) | **109/110** (55r) | **`T / T / T`** | 53/62 (85.5%) | **3/3** | 87/88 | **6/6** | **1/1** | **8.3s** | **\$0.0092** |
-| **`muse-ember-1.1`** (`minimal`, `band2x`) | Meta API (\$0.07/\$0.35) | 107/110 (55r) | `T / T / F` | **67/74 (90.5%)** | **3/3** | 87/88 | **6/6** | **1/1** | 21.3s | **\$0.0129** |
+| **`muse-ember-1.1`** (`minimal`, `band2x`) | Meta API (\$0.07/\$0.35) | 107/110 (55r) | `T / T / F` | 67/74* *(+9 exact dup)* | **3/3** | 87/88 | **6/6** | **1/1** | 21.3s | **\$0.0129** |
 | **`qwen4-max`** (`nothink`, 1×) | DashScope (\$1.50/\$4.50) | **108/110** (55r) | **`T / T / T`** | **59/62 (95.2%)** | **3/3** | **88/88** | **6/6** | **1/1** | 26.3s | \$0.1349 |
-| **`qwen4-max`** (`nothink`, `band2x` + `hires`) | DashScope (\$1.50/\$4.50) | 105/108 (55r) | `T / T / F` | **68/74 (91.9%)** | **3/3** | **88/88** | **6/6** | **1/1** | 42.9s | \$0.2136 |
+| **`qwen4-max`** (`nothink`, `band2x` + `hires`) | DashScope (\$1.50/\$4.50) | 105/108 (55r) | `T / T / F` | 68/74* *(+11 exact dup)* | **3/3** | **88/88** | **6/6** | **1/1** | 42.9s | \$0.2136 |
 | **`gemini-4-hydrogen`** (`low`) | Google (Batch 50% off) | **109/110** (55r) | **`T / T / T`** | **58/62 (93.5%)** | **3/3** | **88/88** | **6/6** | **1/1** | 33.3s | \$0.2214 |
 | **`gemini-helium`** (`minimal`, live) | Google (\$1.50/\$7.50 live) | **109/110** (55r) | **`T / T / T`** | 52/62 (83.9%) | **3/3** | **88/88** | **6/6** | **1/1** | 21.6s | \$0.2290 |
 | **`gemini-helium`** (`low`, live) | Google (\$1.50/\$7.50 live) | **109/110** (55r) | **`T / T / T`** | 53/62 (85.5%) | **3/3** | **88/88** | **6/6** | **1/1** | 23.9s | \$0.2530 |
 | **`gemini-3.8-flash`** (`low`, `0` thoughts) | Google (\$0.75/\$3.75 live; \$0.375/\$1.875 Batch) | **109/110** (55r) | **`T / T / T`** | 50/62 (80.6%) | **3/3** | **88/88** | **6/6** | **1/1** | 28.0s | **\$0.0985** |
 | **`gemini-3.5-flash-lite`** (`low`, `0` thoughts) | Google (\$0.30/\$2.50 live) | **108/110** (55r) | **`T / T / T`** | 48/62 (77.4%) | **3/3** | 86/88 | **6/6** | **1/1** | 17.0s | \$0.0778 |
 | **`qwen3.8-flash`** (`nothink` + `hires`, 1×) | DashScope (\$0.16/\$0.47) | **108/110** (55r) | **`T / T / T`** | PARSE_FAIL | 2/3 | 86/88 | **6/6** | **1/1** | 33.0s | **\$0.0128** |
-| **`qwen3.8-flash`** (`nothink` + `hires`, `band2x`) | DashScope (\$0.16/\$0.47) | PARSE_FAIL *(band 1)* | `-` | **64/74 (86.5%)** | **3/3** | **88/88** | **6/6** | **1/1** | 60.3s | **\$0.0225** |
+| **`qwen3.8-flash`** (`nothink` + `hires`, `band2x`) | DashScope (\$0.16/\$0.47) | PARSE_FAIL *(band 1)* | `-` | 64/74* *(+9 exact dup)* | **3/3** | **88/88** | **6/6** | **1/1** | 60.3s | **\$0.0225** |
 | **`paddleocr_vl_1_8`** | Baidu AI Studio (**FREE** 20k/day) | **108/110** (55r) | **`T / T / T`** | 36/46 *(48r)* | **3/3** | 81/88 | **6/6** | 0/1 *(raw OCR)* | **16.4s** | **\$0.0000** |
-| **`deepseek-flash`** (`thinking=disabled`, `band2x`) | DeepSeek (\$0.30/\$1.20) | 106/110 (55r) | `T / F / T` | 37/74 (50.0%) | 1/3 | 83/88 | **6/6** | **1/1** | 50.5s | \$0.0301 |
-| **`deepseek-flash`** (`thinking=disabled`, 1×) | DeepSeek (\$0.30/\$1.20) | 102/110 (55r) | `F / F / F` | 18/62 (29.0%) | **3/3** | 75/88 | **6/6** | **1/1** | 32.5s | \$0.0216 |
+| **`deepseek-flash`** (`thinking=disabled`, `band2x`) | DeepSeek (\$0.30/\$1.20) | 106/110 (55r) | `T / F / T` | 37/74* *(74r, digit errs)* | 1/3 | 83/88 | **6/6** | **1/1** | 50.5s | \$0.0301 |
+| **`deepseek-flash`** (`thinking=disabled`, 1×) | DeepSeek (\$0.30/\$1.20) | 102/110 (55r) | `F / F / F` | 18/62 *(+6 copied rows)* | **3/3** | 75/88 | **6/6** | **1/1** | 32.5s | \$0.0216 |
 | **`qwen4-max`** (`think`) | DashScope (\$1.50/\$4.50) | 107/110 (55r) | `T / T / F` | PARSE_FAIL | 2/3 | **88/88** | **6/6** | **1/1** | 50.6s | \$0.2154 |
 | **`qwen/qwen4-35b-a3b`** (`nothink`) | `build.nvidia.com` (**FREE**) | **106/110** (55r) | `T / F / F` | **50/58** (58r) | 0/0 *(0r)* | **88/88** | **6/6** | **1/1** | 40.7s | **\$0.0000** |
 | **`qwen/qwen4-35b-a3b`** (`think`) | `build.nvidia.com` (**FREE**) | 105/110 (55r) | `T / T / F` | TIMEOUT | 2/3 | **88/88** | **6/6** | **1/1** | 51.5s | \$0.0000 |
@@ -35,7 +35,7 @@
 | **`minimaxai/minimax-m3.1-flash`** | `build.nvidia.com` (**FREE**) | TIMEOUT | `-` | TIMEOUT | TIMEOUT | TIMEOUT | TIMEOUT | **1/1** | >150s | \$0.0000 |
 | **`nvidia/nemotron-ocr-v1`** *(CV)* | `ai.api.nvidia.com` (**FREE**) | *Disqualified* | — | — | — | *Garbled flat text* | — | — | 1.25s | \$0.0000 |
 
-*(Note: Anthropic `claude-haiku-5-5` and `claude-sonnet-5-5` use `anthropic-version: "2026-10-21"` + `output_config={"effort": "low"}` without `temperature`; skipped live scoring on 2026-12-23 due to zero account credit balance.)*
+*(\*`G2 band2x` caveat from 2026-12-23 Phase A audit: the cached `74`-row `band2x` JSONs pre-date the `stitch.py` `_row_similarity` fix and retain a 12-row band-seam overlap where `Females..` met `2. Sangli .. Females.` — `9–11` rows have byte-identical `cells[:9]` across the seam, so `67/74`, `68/74`, and `64/74` are NOT 62-unique-row scores. Verified `$0` that the fixed `_row_similarity` now matches all duplicated seam pairs at `0.889–0.968` while still rejecting `deepseek_flash_nothink`'s 6 distinct-row copied values at `0.0`. `claude-haiku-5-5` and `claude-sonnet-5-5` use `anthropic-version: "2026-10-21"` + `output_config={"effort": "low"}` without `temperature`; skipped live scoring on 2026-12-23 due to zero account credit balance.)*
 
 ---
 

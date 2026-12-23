@@ -29,7 +29,13 @@ from openindica_census.paddle_client import (
     _norm_label,
     html_table_to_schema,
 )
-from openindica_census.reconcile import CheckResult, parse_census_number, reconcile_table
+from openindica_census.reconcile import (
+    CheckResult,
+    is_area_aga_column,
+    is_currency_column,
+    parse_census_number,
+    reconcile_table,
+)
 
 PADDLE_TABLES_ARROW_SCHEMA = pa.schema(
     [
@@ -65,6 +71,21 @@ WITNESS_COMPARISON_FIELDNAMES: list[str] = [
     "row_match_score",
     "comparison_status",
     "primary_verification_status",
+    "source_page_url",
+]
+
+HEALED_CELLS_FIELDNAMES: list[str] = [
+    "table_id",
+    "scan_page",
+    "row_index",
+    "col_index",
+    "row_label",
+    "old_raw",
+    "healed_raw",
+    "row_match_score",
+    "horiz_checks_closed",
+    "vert_checks_closed",
+    "witness",
     "source_page_url",
 ]
 
@@ -423,8 +444,11 @@ def heal_tables_with_2d_paddle_witness(
                 if not pad_raw or c_idx >= len(cells_list):
                     continue
                 old_raw = str(cells_list[c_idx])
-                old_pc = parse_census_number(old_raw)
-                pad_pc = parse_census_number(pad_raw)
+                col_meta = cols[c_idx]
+                c_is_cur = is_currency_column(col_meta)
+                c_is_aga = is_area_aga_column(col_meta)
+                old_pc = parse_census_number(old_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
+                pad_pc = parse_census_number(pad_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
                 if pad_pc.is_illegible or pad_pc.value is None:
                     continue
                 if old_pc.value is not None and abs(old_pc.value - pad_pc.value) < 1e-6:
@@ -465,6 +489,8 @@ def heal_tables_with_2d_paddle_witness(
                     pre_map = dict(row_obj.get("pre_heal_cells") or {})
                     pre_map.setdefault(str(c_idx), old_raw)
                     row_obj["pre_heal_cells"] = pre_map
+                    if not row_obj.get("crop_provenance_ref"):
+                        row_obj["crop_provenance_ref"] = f"paddle_ocr:2d_orthogonal:{old_raw}->{pad_raw}"
                     healed_ledger.append(
                         {
                             "table_index": tbl_idx,
@@ -498,9 +524,12 @@ def build_witness_comparison_rows(
     tidy_status_lookup: dict[tuple[str, int, int], str],
     paddle_by_scan: dict[int, PaddlePageResult],
     ia_id: str,
+    source_url_by_scan: dict[int, str] | None = None,
+    default_item_url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build cell-by-cell Primary vs. PaddleOCR witness comparison rows across all assembled tables."""
     comparison_rows: list[dict[str, Any]] = []
+    url_map = source_url_by_scan or {}
 
     for tid, tbl in zip(table_ids, assembled_tables, strict=True):
         cols = tbl.get("columns") or []
@@ -542,7 +571,10 @@ def build_witness_comparison_rows(
                     else []
                 )
                 matched = match_primary_rows_to_paddle(sp_rows, col_idxs, pad_rows)
-                src_url = f"https://archive.org/details/{ia_id}/page/n{sp}"
+                src_url = url_map.get(sp) or (
+                    f"{default_item_url}#page={sp}" if (default_item_url and "archive.org" not in default_item_url)
+                    else f"https://archive.org/details/{ia_id}/page/n{sp}"
+                )
 
                 for local_r_pos, prow in enumerate(sp_rows):
                     r_idx = int(prow.get("row_index", local_r_pos))
@@ -559,23 +591,30 @@ def build_witness_comparison_rows(
                         col_meta = cols[global_ci]
                         chdr = " > ".join(str(h) for h in (col_meta.get("header_path") or []) if str(h).strip())
                         prim_raw = str(pcells[global_ci]) if global_ci < len(pcells) else ""
-                        prim_pc = parse_census_number(prim_raw)
+                        c_is_cur = is_currency_column(col_meta)
+                        c_is_aga = is_area_aga_column(col_meta)
+                        prim_pc = parse_census_number(prim_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
                         prim_vstatus = tidy_status_lookup.get((tid, r_idx, global_ci), "unchecked")
 
-                        if pad_row is None or local_ci >= len(pad_cells):
-                            pad_raw = ""
+                        if pad_row is None or m_score < 0.55 or local_ci >= len(pad_cells):
+                            pad_raw = str(pad_cells[local_ci]) if (pad_row is not None and local_ci < len(pad_cells)) else ""
                             pad_num = None
                             c_status = "unmatched_in_paddle"
                         else:
                             pad_raw = str(pad_cells[local_ci])
-                            pad_pc = parse_census_number(pad_raw)
+                            pad_pc = parse_census_number(pad_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
                             pad_num = pad_pc.value
                             if prim_raw.strip() == pad_raw.strip():
                                 c_status = "exact_match"
-                            elif _norm_cell_val(prim_raw) == _norm_cell_val(pad_raw) or (
+                            elif (
+                                _norm_cell_val(prim_raw) != ""
+                                and _norm_cell_val(prim_raw) == _norm_cell_val(pad_raw)
+                            ) or (
                                 prim_pc.value is not None
                                 and pad_pc.value is not None
                                 and abs(prim_pc.value - pad_pc.value) < 1e-6
+                                and not (prim_raw.strip() == "" and pad_pc.is_nil)
+                                and not (pad_raw.strip() == "" and prim_pc.is_nil)
                             ):
                                 c_status = "numeric_match"
                             else:
@@ -614,6 +653,8 @@ def export_paddle_corpus(
     ia_id: str,
     volume_meta: dict[str, Any],
     paddle_dir: Path | None = None,
+    healed_ledger: list[dict[str, Any]] | None = None,
+    source_url_by_scan: dict[int, str] | None = None,
 ) -> dict[str, Any] | None:
     """Write the complete segregated ``<release_dir>/paddle_ocr/`` multi-format secondary corpus."""
     # Remove any legacy top-level loose paddle_ocr.jsonl clutter
@@ -622,6 +663,13 @@ def export_paddle_corpus(
         legacy_loose.unlink()
 
     ordered = sorted(page_records, key=lambda r: int(r.get("scan_page", 0)))
+    default_item_url = str((volume_meta.get("source") or {}).get("item_url") or "")
+    url_map: dict[int, str] = dict(source_url_by_scan or {})
+    for rec in ordered:
+        sp = int(rec.get("scan_page", 0))
+        u = str(rec.get("source_page_url") or (rec.get("image_provenance") or {}).get("source_page_url") or "")
+        if u and sp not in url_map:
+            url_map[sp] = u
     paddle_by_scan: dict[int, PaddlePageResult] = {}
     jsonl_lines: list[str] = []
     md_sections: list[str] = []
@@ -774,7 +822,41 @@ def export_paddle_corpus(
         tidy_status_lookup=tidy_status_lookup,
         paddle_by_scan=paddle_by_scan,
         ia_id=ia_id,
+        source_url_by_scan=url_map,
+        default_item_url=default_item_url,
     )
+
+    healed_rows_out: list[dict[str, Any]] = []
+    for h in healed_ledger or []:
+        t_idx = int(h.get("table_index", -1))
+        tid = table_ids[t_idx] if 0 <= t_idx < len(table_ids) else str(h.get("table_id") or "")
+        sp = int(h.get("scan_page", 0))
+        surl = url_map.get(sp) or (
+            f"{default_item_url}#page={sp}"
+            if (default_item_url and "archive.org" not in default_item_url)
+            else f"https://archive.org/details/{ia_id}/page/n{sp}"
+        )
+        healed_rows_out.append(
+            {
+                "table_id": tid,
+                "scan_page": sp,
+                "row_index": int(h.get("row_index", 0)),
+                "col_index": int(h.get("col_index", 0)),
+                "row_label": str(h.get("row_label") or ""),
+                "old_raw": str(h.get("old_raw") or ""),
+                "healed_raw": str(h.get("healed_raw") or ""),
+                "row_match_score": float(h.get("row_match_score") or 0.0),
+                "horiz_checks_closed": int(h.get("horiz_checks_closed") or 0),
+                "vert_checks_closed": int(h.get("vert_checks_closed") or 0),
+                "witness": str(h.get("witness") or "PaddleOCR-VL-1.8:2d_orthogonal"),
+                "source_page_url": surl,
+            }
+        )
+    healed_csv = p_root / "healed_cells_ledger.csv"
+    with healed_csv.open("w", newline="", encoding="utf-8") as hf:
+        hw = csv.DictWriter(hf, fieldnames=HEALED_CELLS_FIELDNAMES)
+        hw.writeheader()
+        hw.writerows(healed_rows_out)
 
     comp_pq = p_root / "witness_comparison.parquet"
     pq.write_table(
@@ -817,6 +899,7 @@ def export_paddle_corpus(
         "- `tables_csv/*.csv` — `colspan`/`rowspan`-expanded 2D CSVs per table block.\n"
         "- `paddle_tables.parquet` — Long-format Parquet of all PaddleOCR table cells (also in `volume.duckdb` / `volume.sqlite` as `paddle_tables`).\n"
         "- `witness_comparison.parquet` & `witness_comparison.csv` — Cell-by-cell Primary vs. PaddleOCR verification ledger (also in `volume.duckdb` / `volume.sqlite` as `paddle_witness_comparison`).\n"
+        "- `healed_cells_ledger.csv` — Full audit trail of anti-Goodhart 2D orthogonal witness cell heals (`old_raw -> healed_raw`, `row_match_score`, checks closed; also in DuckDB/SQLite as `paddle_healed_cells`).\n"
     )
     (p_root / "README.md").write_text(readme_text, encoding="utf-8")
 
@@ -826,8 +909,10 @@ def export_paddle_corpus(
         "tables_parquet": tables_pq,
         "witness_comparison_parquet": comp_pq,
         "witness_comparison_csv": comp_csv,
+        "healed_cells_csv": healed_csv,
         "table_cell_rows": table_cell_rows,
         "comparison_rows": comp_rows,
+        "healed_cells_rows": healed_rows_out,
         "summary": {
             "pages_count": len(jsonl_lines),
             "table_blocks_exported": html_files_written,
@@ -837,5 +922,6 @@ def export_paddle_corpus(
             "digit_disagreements": n_disagree,
             "unmatched_in_paddle": n_unmatched,
             "comparable_agreement_rate": agree_rate,
+            "healed_cells_count": len(healed_rows_out),
         },
     }

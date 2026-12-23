@@ -392,3 +392,254 @@ def test_local_pdf_client_metadata_jbig2_detection_and_page_render(tmp_path: Pat
     j_info = LocalPDFClient(jbig_pdf).inspect_pdf()
     assert j_info["jbig2_detected"] is True
     assert "JBIG2" in j_info["jbig2_warning"]
+
+
+def test_phase_a_audit_fixes_non_additive_aga_tru_cross_table() -> None:
+    """Regression tests for Location Code/Serial cols, A.G.A. half-annas, mixed-row_type T/R/U, and partial age denominators."""
+    from openindica_census.reconcile import reconcile_cross_tables
+
+    # Non-additive code/serial headers must NOT be summed, while 'No. of Persons'/'Houses' stay additive
+    assert is_non_additive_column({"header_path": ["Location Code"]}) is True
+    assert is_non_additive_column({"header_path": ["Sl. No."]}) is True
+    assert is_non_additive_column({"header_path": ["Sr. No."]}) is True
+    assert is_non_additive_column({"header_path": ["Serial Number"]}) is True
+    assert is_non_additive_column({"header_path": ["Town/Village Code"]}) is True
+    assert is_non_additive_column({"header_path": ["Code"]}) is True
+    assert is_non_additive_column({"header_path": ["No. of Persons"]}) is False
+    assert is_non_additive_column({"header_path": ["Occupied Residential Houses", "No. of Houses"]}) is False
+
+    # A.G.A. fractional half-annas (e.g. '61,890 35 12½')
+    pc_half = parse_census_number("61,890 35 12½", is_area_aga=True)
+    assert pc_half.currency_unit == "A.G.A."
+    assert pc_half.value is not None
+    assert abs(pc_half.value - (61890 + 35 / 40.0 + 12.5 / 640.0)) < 1e-6
+
+    # Stacked T/R/U where VLM labels Total as 'total' and Rural/Urban as 'data'
+    tru_mixed = {
+        "columns": [
+            {"col_index": 0, "printed_col_num": "1", "header_path": ["Location Code"]},
+            {"col_index": 1, "printed_col_num": "2", "header_path": ["Total Population", "Persons"]},
+            {"col_index": 2, "printed_col_num": "3", "header_path": ["Total Population", "Males"]},
+            {"col_index": 3, "printed_col_num": "4", "header_path": ["Total Population", "Females"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "total", "group_path": ["District A"], "row_label": "Total", "cells": ["01", "1000", "520", "480"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["District A"], "row_label": "Rural", "cells": ["01", "800", "415", "385"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["District A"], "row_label": "Urban", "cells": ["01", "200", "105", "95"]},
+        ],
+    }
+    rep = reconcile_table(tru_mixed)
+    assert rep.failed == 0
+    assert any(c.rule == "vertical_tru_total" and c.status == "pass" for c in rep.checks)
+    assert all(0 not in c.col_indices for c in rep.checks if c.rule.startswith("vertical_"))
+
+    # Partial age distribution missing upper buckets (like n0049 vs n0085 Mahome 5/9 cols) must NOT divide by partial sum
+    partial_cnt = {
+        "table_title": "No. II.A",
+        "source_scan_pages": [49],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "11", "header_path": ["Mahomedans", "Not exceeding 1 year."]},
+            {"col_index": 1, "printed_col_num": "12", "header_path": ["Mahomedans", "Above 1 and not exceeding 6 years."]},
+            {"col_index": 2, "printed_col_num": "13", "header_path": ["Mahomedans", "Above 6 and not exceeding 12 years."]},
+            {"col_index": 3, "printed_col_num": "14", "header_path": ["Mahomedans", "Above 12 and not exceeding 20 years."]},
+            {"col_index": 4, "printed_col_num": "15", "header_path": ["Mahomedans", "Above 20 and not exceeding 30 years."]},
+        ],
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Dhulia Males", "cells": ["100", "380", "390", "370", "485"]}],
+    }
+    partial_pct = {
+        "table_title": "No. II.B",
+        "source_scan_pages": [85],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "11", "header_path": ["Mahomedans", "Percentage", "Not exceeding 1 year."]},
+            {"col_index": 1, "printed_col_num": "12", "header_path": ["Mahomedans", "Percentage", "Above 1 and not exceeding 6 years."]},
+            {"col_index": 2, "printed_col_num": "13", "header_path": ["Mahomedans", "Percentage", "Above 6 and not exceeding 12 years."]},
+            {"col_index": 3, "printed_col_num": "14", "header_path": ["Mahomedans", "Percentage", "Above 12 and not exceeding 20 years."]},
+            {"col_index": 4, "printed_col_num": "15", "header_path": ["Mahomedans", "Percentage", "Above 20 and not exceeding 30 years."]},
+        ],
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Dhulia Males", "cells": ["3·36", "15·02", "15·43", "14·59", "19·25"]}],
+    }
+    assert reconcile_cross_tables([partial_cnt, partial_pct]) == []
+
+
+def test_merge_band_tables_sex_label_prefix_and_vertical_cont_guard() -> None:
+    """Fix G2 band2x 12-row duplication ('Females..' vs '2. Sangli .. Females.') & unsafe contd stitching."""
+    from openindica_census.stitch import can_continue_vertically, merge_band_tables
+
+    cols = [{"col_index": i, "printed_col_num": str(i + 1), "header_path": ["Hindoos", f"A{i}"]} for i in range(4)]
+    top = {
+        "columns": cols,
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["1. Miraj"], "row_label": "1. Miraj .. { Males ..", "cells": ["4·65", "17·95", "16·80", "14·00"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["1. Miraj"], "row_label": "Females..", "cells": ["5·42", "17·28", "14·45", "13·98"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["2. Sangli"], "row_label": "2. Sangli .. .. { Males ..", "cells": ["4·47", "12·88", "14·87", "14·67"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["2. Sangli"], "row_label": "Females..", "cells": ["4·15", "12·81", "13·94", "13·97"]},
+        ],
+    }
+    bot = {
+        "columns": cols,
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "1. Miraj .. Females..", "cells": ["5·42", "17·28", "14·45", "13·98"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "2. Sangli .. Males ..", "cells": ["4·47", "12·88", "14·87", "14·67"]},
+            {"row_index": 2, "row_type": "data", "group_path": [], "row_label": "2. Sangli .. Females.", "cells": ["4·15", "12·81", "13·94", "13·97"]},
+            {"row_index": 3, "row_type": "total", "group_path": [], "row_label": "Total..", "cells": ["18·69", "60·92", "60·06", "56·62"]},
+        ],
+    }
+    merged = merge_band_tables(top, bot)
+    assert len(merged["rows"]) == 5
+
+    # Distinct column schemas must NOT stitch just because next_title mentions 'contd'
+    t_a = {
+        "table_title": "Table A",
+        "columns": [{"col_index": 0, "printed_col_num": "1", "header_path": ["Population"]}],
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "X", "cells": ["10"]}],
+    }
+    t_b = {
+        "table_title": "Table B—contd.",
+        "columns": [{"col_index": 0, "printed_col_num": "9", "header_path": ["Revenue Rs."]}],
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Y", "cells": ["20"]}],
+    }
+    assert can_continue_vertically(t_a, t_b) is False
+
+    # Headerless continuation with a distinct non-continuation title must NOT stitch onto previous table
+    t_headerless_titled = {
+        "table_title": "Summary of Cattle",
+        "columns": [{"col_index": 0, "printed_col_num": "1", "header_path": ["1"]}],
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Z", "cells": ["30"]}],
+    }
+    assert can_continue_vertically(t_a, t_headerless_titled) is False
+
+
+def test_local_pdf_urls_healed_ledger_ddi_and_stitched_crop_coords(tmp_path: Path) -> None:
+    """Ensure local --pdf volumes never emit archive.org URLs, export healed_cells_ledger, document .d/.e, and crop page-local rows."""
+    import duckdb
+    from PIL import Image, ImageDraw
+
+    from openindica_census.paddle_client import _norm_cell_val
+
+    assert _norm_cell_val("") == ""
+    assert _norm_cell_val("..") == "0"
+
+    pdf_url = "https://censusindia.gov.in/nada/index.php/catalog/1234"
+    pages_dir = tmp_path / "pages"
+    paddle_dir = pages_dir / "paddle"
+    scans_dir = tmp_path / "scans"
+    for d in (pages_dir, paddle_dir, scans_dir):
+        d.mkdir(parents=True)
+
+    # Create two 400x600 synthetic scans with top-vs-bottom visual markers to verify crop Y offset
+    for sp in (1, 2):
+        im = Image.new("RGB", (400, 600), (255, 255, 255))
+        dr = ImageDraw.Draw(im)
+        dr.rectangle([20, 120, 380, 380], fill=(20, 200, 20))  # green in upper/middle of page
+        dr.rectangle([20, 420, 380, 560], fill=(200, 20, 20))  # red near bottom of page
+        im.save(scans_dir / f"n{sp:04d}.jpg")
+
+    (tmp_path / "volume_metadata.json").write_text(
+        json.dumps(
+            {
+                "doc_id": "pca_local_1961",
+                "bibliographic": {"title": "Census 1961 PCA Local Test"},
+                "source": {"repository": "Census Digital Library", "identifier": "pca_local_1961", "item_url": pdf_url},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cols = [
+        {"col_index": 0, "printed_col_num": "1", "header_path": ["Hindoos", "Males"]},
+        {"col_index": 1, "printed_col_num": "2", "header_path": ["Hindoos", "Females"]},
+        {"col_index": 2, "printed_col_num": "3", "header_path": ["Hindoos", "Total"]},
+    ]
+    # Page 1: 29 dummy rows + subtotal so Page 2's row 0 starts a fresh block at stitched row_index=30!
+    p1_rows = [
+        {"row_index": i, "row_type": "data", "group_path": [], "row_label": f"Town {i}", "cells": ["10", "10", "20"]}
+        for i in range(29)
+    ] + [
+        {"row_index": 29, "row_type": "subtotal", "group_path": [], "row_label": "Page 1 Subtotal", "cells": ["290", "290", "580"]}
+    ]
+    # Page 2: row 0 has an OCR slip (12 vs 15) healable by 2D Paddle witness; row 1 has unhealed mismatch at TOP of page 2
+    p2_rows = [
+        {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "Wullah", "cells": ["12", "20", "35"]},
+        {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "Alpha", "cells": ["40", "20", "55"]},
+        {"row_index": 2, "row_type": "total", "group_path": [], "row_label": "Total", "cells": ["55", "40", "90"]},
+    ]
+    for sp, pp, rlist in ((1, "1", p1_rows), (2, "2", p2_rows)):
+        (pages_dir / f"n{sp:04d}.json").write_text(
+            json.dumps(
+                {
+                    "ia_id": "pca_local_1961",
+                    "scan_page": sp,
+                    "source_page_url": f"{pdf_url}#page={sp}",
+                    "tiers_used": ["tier1_ember", "tier2_gemini_flash"] if sp == 2 else ["tier1_ember"],
+                    "extraction": {
+                        "page_class": "statistical_table_single",
+                        "printed_page_number": pp,
+                        "table_title": "Table I" if sp == 1 else "Table I—contd.",
+                        "is_facing_spread_half": "none",
+                        "prose_text": "",
+                        "columns": cols,
+                        "rows": rlist,
+                        "footnotes": ["* Local note."],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    html_p2 = (
+        "<table><tr><th>Town</th><th>Males</th><th>Females</th><th>Total</th></tr>"
+        "<tr><td>Wullah</td><td>15</td><td>20</td><td>35</td></tr>"
+        "<tr><td>Alpha</td><td>40</td><td>20</td><td>55</td></tr>"
+        "<tr><td>Total</td><td>55</td><td>40</td><td>90</td></tr></table>"
+    )
+    (paddle_dir / "n0002.paddle.json").write_text(
+        json.dumps(
+            {
+                "model": "PaddleOCR-VL-1.8",
+                "blocks": [{"block_label": "table", "block_bbox": [0, 0, 400, 600], "block_content": html_p2}],
+                "table_blocks": [{"block_label": "table", "block_bbox": [0, 0, 400, 600], "block_content": html_p2}],
+                "markdown_text": html_p2,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    qa = assemble_volume("pca_local_1961", tmp_path)
+    rel = tmp_path / "release"
+
+    assert qa["backup_escalated_pages"] == 1
+    assert qa["flash_escalated_pages"] == 1
+    assert qa["paddle_2d_healed_cells"] == 1
+
+    # No archive.org URLs leaked anywhere on local PDF outputs
+    for fname in ("volume_full.md", "volume_narrative.md", "volume_reader.html", "verification_report.html", "verification_queue.csv", "indicator_definitions.jsonl", "geography_entities.csv", "paddle_ocr/witness_comparison.csv"):
+        txt = (rel / fname).read_text(encoding="utf-8")
+        assert "archive.org/details/pca_local_1961" not in txt, f"Hardcoded archive.org URL leaked into {fname}"
+
+    # 2D Paddle healed ledger exists and records old_raw -> healed_raw
+    hl_path = rel / "paddle_ocr" / "healed_cells_ledger.csv"
+    assert hl_path.is_file()
+    hl_rows = list(csv.DictReader(hl_path.open(encoding="utf-8")))
+    assert len(hl_rows) == 1
+    assert hl_rows[0]["old_raw"] == "12" and hl_rows[0]["healed_raw"] == "15"
+    assert "archive.org" not in hl_rows[0]["source_page_url"]
+
+    con = duckdb.connect(str(rel / "volume.duckdb"), read_only=True)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM paddle_healed_cells").fetchone()[0] == 1
+    finally:
+        con.close()
+
+    # DDI & README document .d and .e extended missing codes
+    ddi_txt = (rel / "ddi_codebook.xml").read_text(encoding="utf-8")
+    assert ".d" in ddi_txt and ".e" in ddi_txt
+    readme_txt = (rel / "README.md").read_text(encoding="utf-8")
+    assert ".d" in readme_txt and ".e" in readme_txt
+
+    # Verification queue crop for Alpha (stitched row_index=31, page-local row 1 of 3 on n0002)
+    # must hit near the TOP of page 2 (green marker), NOT bottom (red marker)!
+    vq_rows = list(csv.DictReader((rel / "verification_queue.csv").open(encoding="utf-8")))
+    alpha_item = next(r for r in vq_rows if r["row_label"] == "Alpha")
+    assert alpha_item["crop_relpath"] == "crops/n0002_fail_r1.jpg"
+    with Image.open(rel / alpha_item["crop_relpath"]) as cim:
+        px = cim.convert("RGB").getpixel((cim.width // 2, int(cim.height * 0.65)))
+    assert px[1] > px[0] + 50, f"Crop sampled wrong Y region (expected green top, got RGB={px})"

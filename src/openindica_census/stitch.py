@@ -87,6 +87,7 @@ def _row_similarity(
     lb = normalize_row_label(r_bot.get("row_label", ""))
 
     lbl_sim = 1.0
+    sex_prefix_compat = False
     if lt and lb:
         lbl_sim = SequenceMatcher(None, lt, lb).ratio()
         lt_s = _LEADING_NUM_RE.sub("", lt).strip()
@@ -94,7 +95,16 @@ def _row_similarity(
         if lt_s and lb_s:
             lbl_sim = max(lbl_sim, SequenceMatcher(None, lt_s, lb_s).ratio())
         if lbl_sim < 0.72:
-            return False, 0.0, True
+            # Handle band-split label asymmetry where one band emits 'Females..' (with group_path)
+            # and the overlapping band emits '2. Sangli .. Females.' — require strong numeric match.
+            pure_sex_tokens = ("males", "male", "females", "female")
+            if (lt_s in pure_sex_tokens and lb_s.endswith(f" {lt_s}")) or (
+                lb_s in pure_sex_tokens and lt_s.endswith(f" {lb_s}")
+            ):
+                sex_prefix_compat = True
+                lbl_sim = 0.75
+            else:
+                return False, 0.0, True
 
     ct = [normalize_cell_value(c) for c in (r_top.get("cells") or [])]
     cb = [normalize_cell_value(c) for c in (r_bot.get("cells") or [])]
@@ -127,7 +137,8 @@ def _row_similarity(
     if bool(lt) != bool(lb) and t_bucket != "anchor" and cell_frac < 0.90:
         return False, 0.0, is_informative
 
-    if cell_frac < 0.75:
+    min_cell_frac = 0.85 if sex_prefix_compat else 0.75
+    if cell_frac < min_cell_frac:
         return False, cell_frac, is_informative
 
     combined = (0.35 * lbl_sim + 0.65 * cell_frac) if (lt and lb) else cell_frac
@@ -1019,17 +1030,17 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
     if any(p_sig) and p_sig == n_sig:
         return True
 
+    next_low = next_title.lower()
+    has_contd = any(k in next_low for k in ("contd", "continued", "cont."))
+
     # Headerless multi-page continuation (common in 1961-1981 PCAs and DCHBs)
     if (
         any(p_sig)
         and not _is_headerless_continuation_cols(p_cols)
         and _is_headerless_continuation_cols(n_cols)
-        and (not next_title.strip() or has_contd if (has_contd := any(k in next_title.lower() for k in ("contd", "continued", "cont."))) else False or not n_ids)
+        and (not next_title.strip() or (has_contd and not n_ids))
     ):
         return True
-
-    next_low = next_title.lower()
-    has_contd = any(k in next_low for k in ("contd", "continued", "cont."))
 
     # Check printed_col_num sequence equality + continuation/matching title
     p_pcols = _printed_col_range(prev_table)
@@ -1052,7 +1063,7 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
         if hdr_matches / len(p_sig) >= 0.85 and (has_contd or titles_similar):
             return True
 
-    return has_contd
+    return False
 
 
 def _stamp_row_provenance(table: dict[str, Any]) -> list[dict[str, Any]]:

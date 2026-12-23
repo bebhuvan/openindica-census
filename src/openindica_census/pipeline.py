@@ -1251,7 +1251,13 @@ def _process_single_page(
                     user_prompt=usr_json,
                 )
                 total_cost += res_q.cost_usd
-                _save_raw_payload(raw_dir, scan.scan_page, "tier2_qwen", res_q, qwen_prov)
+                _save_raw_payload(
+                    raw_dir,
+                    scan.scan_page,
+                    "tier2_qwen_flash" if is_qflash else "tier2_qwen",
+                    res_q,
+                    qwen_prov,
+                )
                 if res_q.parsed_json:
                     q_tbl, q_pp = validate_and_coerce_extraction(res_q.parsed_json, schema)
                     rep_q = reconcile_table(q_tbl)
@@ -2167,7 +2173,10 @@ def _verify_errata_with_zoomed_crops(
                 ),
                 "crop_image_relpath": primary_spec.crop_image_path or "",
                 "crop_sha256": primary_spec.crop_image_sha256,
-                "source_page_url": f"https://archive.org/details/{ia_id}/page/n{p_sp}",
+                "source_page_url": str(
+                    p_rec.get("source_page_url")
+                    or f"https://archive.org/details/{ia_id}/page/n{p_sp}"
+                ),
             }
             with _get_page_lock(p_sp):
                 existing_errs = p_rec.setdefault("confirmed_errata", [])
@@ -2435,7 +2444,7 @@ def assemble_volume(
             ext_coerced["source_scan_pages"] = [int(rec_copy["scan_page"])]
         if rec_copy.get("extraction", {}).get("healed_coords"):
             ext_coerced["healed_coords"] = list(rec_copy["extraction"]["healed_coords"])
-        # Preserve per-row healed_cols / crop_provenance_ref if present
+        # Preserve per-row healed_cols / crop_provenance_ref / pre_heal_cells if present
         old_rows = (rec_copy.get("extraction") or {}).get("rows") or []
         for idx, new_r in enumerate(ext_coerced.get("rows") or []):
             if idx < len(old_rows):
@@ -2443,6 +2452,8 @@ def assemble_volume(
                     new_r["healed_cols"] = list(old_rows[idx]["healed_cols"])
                 if old_rows[idx].get("crop_provenance_ref"):
                     new_r["crop_provenance_ref"] = old_rows[idx]["crop_provenance_ref"]
+                if old_rows[idx].get("pre_heal_cells"):
+                    new_r["pre_heal_cells"] = dict(old_rows[idx]["pre_heal_cells"])
 
         rec_copy["extraction"] = ext_coerced
         rep = reconcile_table(ext_coerced)

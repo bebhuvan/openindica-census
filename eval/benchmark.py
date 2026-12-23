@@ -629,8 +629,16 @@ def score_extraction(doc: dict[str, Any], parsed: dict[str, Any] | None, raw_tex
 
     if doc_id == "G2_1872_pct_table":
         passed = failed = illegible = 0
+        seen_sigs: set[tuple[str, ...]] = set()
+        dup_rows = 0
         for r in rows:
             cells = r.get("cells") or []
+            sig = tuple(str(c).strip() for c in cells[:9])
+            if any(sig):
+                if sig in seen_sigs:
+                    dup_rows += 1
+                else:
+                    seen_sigs.add(sig)
             if any("[illegible]" in str(c).lower() for c in cells):
                 illegible += 1
             nums = [
@@ -645,14 +653,16 @@ def score_extraction(doc: dict[str, Any], parsed: dict[str, Any] | None, raw_tex
                     passed += 1
                 else:
                     failed += 1
+        dup_note = f" +{dup_rows}dup" if dup_rows else ""
         return {
             "json_valid": True,
             "rows": len(rows),
             "cols": n_cols,
             "passed": passed,
             "total": passed + failed,
+            "dup_rows": dup_rows,
             "illegible_rows": illegible,
-            "summary": f"{passed}/{passed + failed} ({len(rows)}r)",
+            "summary": f"{passed}/{passed + failed} ({len(rows)}r{dup_note})",
         }
 
     if doc_id == "G3_1891_inset_table":

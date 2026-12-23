@@ -48,6 +48,7 @@ def parse_census_library_keywords(keywords: str) -> dict[str, Any]:
         "census_year": _to_year(kv.get("census year")),
         "state_or_region": kv.get("india/state", ""),
         "source_library": kv.get("source", ""),
+        # Census Digital Library PDFs terminate Keywords with a bare `= 52737;` catalog ID
         "catalog_number": kv.get("", ""),
     }
 

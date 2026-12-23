@@ -378,7 +378,9 @@ def _norm_cell_val(raw: str | None) -> str:
     if raw is None:
         return ""
     s = str(raw).strip()
-    if not s or _NIL_RE.match(s):
+    if not s:
+        return ""
+    if _NIL_RE.match(s):
         return "0"
     s = _FOOTNOTE_RE.sub("", s).strip()
     s = s.replace("\u00b7", ".").replace("\u2212", "-").replace(",", "").replace(" ", "")

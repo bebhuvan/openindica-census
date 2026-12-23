@@ -27,7 +27,10 @@ from openindica_census.narrative import (
     write_volume_narrative_md,
     write_volume_reader_html,
 )
-from openindica_census.paddle_corpus import export_paddle_corpus
+from openindica_census.paddle_corpus import (
+    HEALED_CELLS_FIELDNAMES,
+    export_paddle_corpus,
+)
 from openindica_census.provenance import (
     TIDY_SCHEMA_FIELDS,
     normalize_volume_meta,
@@ -381,12 +384,30 @@ def _is_straddled_cell(pc: Any, raw_cell: str) -> bool:
     return "[unsexed]" in low or "[spanned]" in low or "[straddled]" in low
 
 
+def _resolve_scan_url(
+    scan_page: int | None,
+    ia_id: str | None,
+    url_by_scan: dict[int, str] | None = None,
+    item_url: str = "",
+    fallback: str = "",
+) -> str:
+    if scan_page is not None and url_by_scan and int(scan_page) in url_by_scan:
+        return url_by_scan[int(scan_page)]
+    if item_url and "archive.org" not in item_url:
+        return f"{item_url}#page={int(scan_page)}" if scan_page is not None else item_url
+    if ia_id and scan_page is not None and (not fallback or "archive.org" in fallback):
+        return f"https://archive.org/details/{ia_id}/page/n{int(scan_page)}"
+    return fallback or (f"https://archive.org/details/{ia_id}" if ia_id else "")
+
+
 def _build_tidy_rows(
     table: dict[str, Any],
     report: ReconciliationReport,
     table_id: str,
     source_page_url: str,
     errata: list[dict[str, Any]] | None = None,
+    url_by_scan: dict[int, str] | None = None,
+    item_url: str = "",
 ) -> list[dict[str, Any]]:
     columns = table.get("columns") or []
     rows = table.get("rows") or []
@@ -420,16 +441,22 @@ def _build_tidy_rows(
 
         row_scan = r.get("source_scan_page") or r.get("scan_page") or default_scan_page
         row_scan_int = None if row_scan is None else int(row_scan)
+        recto_scan_raw = r.get("recto_source_scan_page")
+        recto_scan_int = None if recto_scan_raw is None else int(recto_scan_raw)
         row_printed = str(r.get("printed_page") or default_printed_page)
-        row_url = (
-            f"https://archive.org/details/{ia_id}/page/n{row_scan_int}"
-            if (ia_id and row_scan_int is not None)
-            else source_page_url
-        )
         row_crop_ref = str(r.get("crop_provenance_ref") or table_crop_ref)
 
         for c_idx, col in enumerate(columns):
             col_idx_val = int(col.get("col_index", c_idx))
+            is_recto_col = col.get("spread_half") == "recto" and recto_scan_int is not None
+            cell_scan_int = recto_scan_int if is_recto_col else row_scan_int
+            cell_url = _resolve_scan_url(
+                cell_scan_int,
+                ia_id,
+                url_by_scan=url_by_scan,
+                item_url=item_url,
+                fallback=source_page_url,
+            )
             raw_cell = str(cells[c_idx]) if c_idx < len(cells) else ""
             header_path = " > ".join(str(h) for h in (col.get("header_path") or []))
             pc = parse_census_number(
@@ -471,7 +498,7 @@ def _build_tidy_rows(
             tidy_rows.append(
                 {
                     "table_id": table_id,
-                    "scan_page": row_scan_int,
+                    "scan_page": cell_scan_int,
                     "printed_page": row_printed,
                     "row_index": r_idx,
                     "row_type": r_type,
@@ -490,7 +517,7 @@ def _build_tidy_rows(
                     "footnote_marker": pc.footnote_marker or "",
                     "verification_status": ver_status,
                     "crop_provenance_ref": crop_ref,
-                    "source_page_url": row_url,
+                    "source_page_url": cell_url,
                     "_is_spanned_placeholder": is_spanned,
                     "_is_unavailable": bool(getattr(pc, "is_unavailable", False)),
                     "_is_not_applicable": bool(getattr(pc, "is_not_applicable", False)),
@@ -513,6 +540,8 @@ def export_table_bundle(
     write_datapackage: bool = True,
     write_manifest: bool = True,
     write_errata: bool | None = None,
+    url_by_scan: dict[int, str] | None = None,
+    item_url: str = "",
 ) -> dict[str, Any]:
     """Export one reconciled census table into Diplomatic CSV, Tidy CSV, Parquet, and optional metadata."""
     dip_dir = out_dir / "csv_diplomatic"
@@ -552,6 +581,8 @@ def export_table_bundle(
         table_id=table_id,
         source_page_url=source_page_url,
         errata=errata,
+        url_by_scan=url_by_scan,
+        item_url=item_url,
     )
     tidy_rows = _strip_internal_keys(tidy_rows_full)
 
@@ -658,9 +689,11 @@ def _build_geography_entities(
     table_ids: list[str],
     ia_id: str,
     volume_meta: dict[str, Any],
+    url_by_scan: dict[int, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract deduplicated historical geography crosswalk hooks across all tables."""
     default_province = _infer_province_from_meta(volume_meta)
+    item_url = str((volume_meta.get("source") or {}).get("item_url") or "")
     entities: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
 
     for tid, tbl in zip(table_ids, assembled_tables, strict=True):
@@ -722,10 +755,11 @@ def _build_geography_entities(
                 clean_label.lower(),
             )
             row_scan = r.get("source_scan_page") or r.get("scan_page") or default_scan
-            row_url = (
-                f"https://archive.org/details/{ia_id}/page/n{int(row_scan)}"
-                if row_scan is not None
-                else f"https://archive.org/details/{ia_id}"
+            row_url = _resolve_scan_url(
+                int(row_scan) if row_scan is not None else None,
+                ia_id,
+                url_by_scan=url_by_scan,
+                item_url=item_url,
             )
 
             if key not in entities:
@@ -800,7 +834,7 @@ def _write_volume_stata_dta(
     tidy_rows_full: list[dict[str, Any]],
     volume_meta: dict[str, Any],
 ) -> Path:
-    """Export Stata 15 .dta with <=32-char varnames, value labels, and .a/.b/.c missing codes."""
+    """Export Stata 15 .dta with <=32-char varnames, value labels, and .a/.b/.c/.d/.e missing codes."""
     seen_names: set[str] = set()
     var_map = {name: _sanitize_stata_name(name, seen_names) for name in TIDY_FIELDNAMES}
 
@@ -1445,6 +1479,39 @@ def _write_volume_duckdb(
                 "CREATE TABLE paddle_witness_comparison AS SELECT * FROM read_parquet(?)",
                 [str(pcomp_pq)],
             )
+        hrows = (paddle_bundle or {}).get("healed_cells_rows")
+        if hrows is not None and paddle_jsonl is not None and paddle_jsonl.is_file():
+            con.execute(
+                """
+                CREATE TABLE paddle_healed_cells (
+                    table_id VARCHAR, scan_page BIGINT, row_index BIGINT, col_index BIGINT,
+                    row_label VARCHAR, old_raw VARCHAR, healed_raw VARCHAR,
+                    row_match_score DOUBLE, horiz_checks_closed BIGINT,
+                    vert_checks_closed BIGINT, witness VARCHAR, source_page_url VARCHAR
+                )
+                """
+            )
+            if hrows:
+                con.executemany(
+                    "INSERT INTO paddle_healed_cells VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (
+                            r["table_id"],
+                            int(r["scan_page"]),
+                            int(r["row_index"]),
+                            int(r["col_index"]),
+                            r["row_label"],
+                            r["old_raw"],
+                            r["healed_raw"],
+                            float(r["row_match_score"]),
+                            int(r["horiz_checks_closed"]),
+                            int(r["vert_checks_closed"]),
+                            r["witness"],
+                            r["source_page_url"],
+                        )
+                        for r in hrows
+                    ],
+                )
     finally:
         con.close()
     return out_path
@@ -1742,6 +1809,37 @@ def _write_volume_sqlite(
                     "INSERT INTO paddle_witness_comparison VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     pc_rows,
                 )
+            con.execute(
+                "CREATE TABLE paddle_healed_cells ("
+                + ", ".join(
+                    f"{col} INTEGER" if col in ("scan_page", "row_index", "col_index", "horiz_checks_closed", "vert_checks_closed")
+                    else (f"{col} REAL" if col == "row_match_score" else f"{col} TEXT")
+                    for col in HEALED_CELLS_FIELDNAMES
+                )
+                + ")"
+            )
+            hrows_sq = [
+                (
+                    r["table_id"],
+                    int(r["scan_page"]),
+                    int(r["row_index"]),
+                    int(r["col_index"]),
+                    r["row_label"],
+                    r["old_raw"],
+                    r["healed_raw"],
+                    float(r["row_match_score"]),
+                    int(r["horiz_checks_closed"]),
+                    int(r["vert_checks_closed"]),
+                    r["witness"],
+                    r["source_page_url"],
+                )
+                for r in ((paddle_bundle or {}).get("healed_cells_rows") or [])
+            ]
+            if hrows_sq:
+                con.executemany(
+                    "INSERT INTO paddle_healed_cells VALUES (" + ", ".join("?" for _ in HEALED_CELLS_FIELDNAMES) + ")",
+                    hrows_sq,
+                )
         con.commit()
     finally:
         con.close()
@@ -1954,6 +2052,8 @@ def _write_indicator_definitions_jsonl(
     assembled_tables: list[dict[str, Any]],
     table_ids: list[str],
     ia_id: str,
+    url_by_scan: dict[int, str] | None = None,
+    item_url: str = "",
 ) -> Path:
     """Extract prose methodological notes, flyleaves, and table footnotes into `indicator_definitions.jsonl`."""
     entries: list[str] = []
@@ -1962,7 +2062,13 @@ def _write_indicator_definitions_jsonl(
         ext = rec.get("extraction") if isinstance(rec.get("extraction"), dict) else {}
         prose = str(ext.get("prose_text") or "").strip()
         pp = str(ext.get("printed_page_number") or "")
-        surl = str(rec.get("source_page_url") or f"https://archive.org/details/{ia_id}/page/n{sp}")
+        surl = _resolve_scan_url(
+            sp,
+            ia_id,
+            url_by_scan=url_by_scan,
+            item_url=item_url,
+            fallback=str(rec.get("source_page_url") or ""),
+        )
         if prose:
             entries.append(
                 json.dumps(
@@ -1983,7 +2089,12 @@ def _write_indicator_definitions_jsonl(
     for tid, tbl in zip(table_ids, assembled_tables, strict=True):
         scans = [int(p) for p in (tbl.get("source_scan_pages") or [])]
         sp0 = scans[0] if scans else 0
-        surl = f"https://archive.org/details/{ia_id}/page/n{sp0}" if sp0 else f"https://archive.org/details/{ia_id}"
+        surl = _resolve_scan_url(
+            sp0 if sp0 else None,
+            ia_id,
+            url_by_scan=url_by_scan,
+            item_url=item_url,
+        )
         for fn_txt in tbl.get("footnotes") or []:
             cleaned = str(fn_txt or "").strip()
             if cleaned:
@@ -2019,6 +2130,7 @@ def _write_verification_report_html(
     spread_warnings: list[str],
     page_continuity_warnings: list[dict[str, Any]],
     cross_table_checks: list[dict[str, Any]],
+    url_by_scan: dict[int, str] | None = None,
 ) -> Path:
     """Write self-contained scholarly HTML verification report with zoomed crops & 1-click IA links."""
     bib = volume_meta.get("bibliographic") or {}
@@ -2049,8 +2161,9 @@ def _write_verification_report_html(
         t_status = t.get("status") or ("unchecked" if t_pr is None else ("fail" if t.get("checks_failed", 0) else "pass"))
         badge_cls = "badge-pass" if t_status == "pass" else ("badge-fail" if t_status == "fail" else "badge-muted")
         pr_txt = "Unchecked" if t_pr is None else f"{float(t_pr) * 100:.2f}%"
+        raw_item_url = str(src.get("item_url") or "")
         scan_links = " ".join(
-            f'<a href="https://archive.org/details/{ia_id}/page/n{int(sp)}" target="_blank" rel="noopener">n{int(sp):04d}</a>'
+            f'<a href="{esc(_resolve_scan_url(int(sp), str(qa_report.get("ia_id") or ""), url_by_scan=url_by_scan, item_url=raw_item_url))}" target="_blank" rel="noopener">n{int(sp):04d}</a>'
             for sp in (t.get("scan_pages") or [])
         )
         table_rows_html.append(
@@ -2272,6 +2385,25 @@ def export_volume_release(
         out_dir.parent / "pages" / "paddle" if (out_dir.parent / "pages" / "paddle").is_dir() else None
     )
     meta = normalize_volume_meta(volume_meta, ia_id=ia_id)
+    item_url = str((meta.get("source") or {}).get("item_url") or "")
+    url_by_scan: dict[int, str] = {}
+    page_row_count_by_scan: dict[int, int] = {}
+    for rec in ordered_records:
+        rec_sp = int(rec.get("scan_page", 0))
+        rec_url = str(
+            rec.get("source_page_url")
+            or (rec.get("image_provenance") or {}).get("source_page_url")
+            or ""
+        ).strip()
+        if rec_url:
+            url_by_scan[rec_sp] = rec_url
+        elif item_url and "archive.org" not in item_url:
+            url_by_scan[rec_sp] = f"{item_url}#page={rec_sp}"
+        rec_ext = rec.get("extraction") if isinstance(rec.get("extraction"), dict) else {}
+        page_row_count_by_scan[rec_sp] = max(
+            1,
+            sum(1 for rr in (rec_ext.get("rows") or []) if rr.get("row_type") != "section_header"),
+        )
 
     # Layer 1 & Layers 2-4
     write_volume_metadata(out_dir, meta)
@@ -2310,14 +2442,19 @@ def export_volume_release(
     for er in raw_errata:
         norm_er = _normalize_erratum_row(er)
         sp = None if norm_er["scan_page"] == "" else int(norm_er["scan_page"])
-        r_idx = None if norm_er["row_index"] == "" else int(norm_er["row_index"])
+        r_idx_raw = er.get("source_row_index", norm_er["row_index"])
+        r_idx = None if r_idx_raw in (None, "") else int(r_idx_raw)
         c_list = _parse_col_indices(norm_er["col_indices"])
+        if sp is not None and not norm_er["source_page_url"]:
+            norm_er["source_page_url"] = _resolve_scan_url(
+                sp, ia_id, url_by_scan=url_by_scan, item_url=item_url
+            )
         rel, digest = _ensure_crop_thumbnail(
             out_dir=out_dir,
             scans_dir=resolved_scans_dir,
             scan_page=sp,
             row_index=r_idx,
-            total_rows=table_rows_by_scan.get(sp or -1, 40),
+            total_rows=page_row_count_by_scan.get(sp or -1, table_rows_by_scan.get(sp or -1, 40)),
             col_index=c_list[0] if c_list else None,
             n_cols=table_cols_by_scan.get(sp or -1, 0),
             existing_relpath=norm_er["crop_image_relpath"],
@@ -2358,7 +2495,7 @@ def export_volume_release(
     for tid, tbl in zip(table_ids, assembled_tables, strict=True):
         scan_pages = [int(p) for p in (tbl.get("source_scan_pages") or [])]
         p_first = scan_pages[0] if scan_pages else start_scan
-        src_url = f"https://archive.org/details/{ia_id}/page/n{p_first}"
+        src_url = _resolve_scan_url(p_first, ia_id, url_by_scan=url_by_scan, item_url=item_url)
         rep = reconciler(tbl)
 
         exp = export_table_bundle(
@@ -2371,6 +2508,8 @@ def export_volume_release(
             write_datapackage=False,
             write_manifest=False,
             write_errata=False,
+            url_by_scan=url_by_scan,
+            item_url=item_url,
         )
         tidy_rows_full = _build_tidy_rows(
             table=tbl,
@@ -2378,6 +2517,8 @@ def export_volume_release(
             table_id=tid,
             source_page_url=src_url,
             errata=normalized_errata,
+            url_by_scan=url_by_scan,
+            item_url=item_url,
         )
         all_tidy_rows_full.extend(tidy_rows_full)
         if exp["parquet"]:
@@ -2445,11 +2586,29 @@ def export_volume_release(
             )
 
         rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(tbl.get("rows") or [])}
+        tbl_cols = tbl.get("columns") or []
         for chk in rep.checks:
             if chk.status != "fail":
                 continue
             r_obj = rows_by_idx.get(chk.row_index) if chk.row_index is not None else None
-            r_sp = int((r_obj or {}).get("source_scan_page") or p_first)
+            all_recto = bool(chk.col_indices) and all(
+                0 <= ci < len(tbl_cols) and tbl_cols[ci].get("spread_half") == "recto"
+                for ci in chk.col_indices
+            )
+            if all_recto and (r_obj or {}).get("recto_source_scan_page") is not None:
+                r_sp = int(r_obj["recto_source_scan_page"])  # type: ignore[index]
+                crop_ri = (
+                    int(r_obj["recto_source_row_index"])  # type: ignore[index]
+                    if r_obj and r_obj.get("recto_source_row_index") is not None
+                    else chk.row_index
+                )
+            else:
+                r_sp = int((r_obj or {}).get("source_scan_page") or p_first)
+                crop_ri = (
+                    int(r_obj["source_row_index"])
+                    if r_obj and r_obj.get("source_row_index") is not None
+                    else chk.row_index
+                )
             if (str(r_sp), str(chk.row_index or ""), str(chk.rule)) in errata_sig_set:
                 continue
             if (str(r_sp), chk.row_label.strip().lower(), str(chk.printed or "")) in errata_label_set:
@@ -2458,8 +2617,8 @@ def export_volume_release(
                 out_dir=out_dir,
                 scans_dir=resolved_scans_dir,
                 scan_page=r_sp,
-                row_index=chk.row_index,
-                total_rows=max(1, len(tbl.get("rows") or [])),
+                row_index=crop_ri,
+                total_rows=page_row_count_by_scan.get(r_sp, max(1, len(tbl.get("rows") or []))),
                 col_index=chk.col_indices[0] if chk.col_indices else None,
                 n_cols=rep.n_columns,
                 kind="fail",
@@ -2477,19 +2636,39 @@ def export_volume_release(
                     "computed": chk.computed,
                     "diff": chk.diff,
                     "crop_relpath": crop_rel,
-                    "source_page_url": f"https://archive.org/details/{ia_id}/page/n{r_sp}",
+                    "source_page_url": _resolve_scan_url(
+                        r_sp, ia_id, url_by_scan=url_by_scan, item_url=item_url
+                    ),
                 }
             )
 
         for r_idx, c_idx, raw_ill in rep.illegible_cells:
             r_obj = rows_by_idx.get(r_idx)
-            r_sp = int((r_obj or {}).get("source_scan_page") or p_first)
+            is_recto_ill = (
+                0 <= c_idx < len(tbl_cols)
+                and tbl_cols[c_idx].get("spread_half") == "recto"
+                and (r_obj or {}).get("recto_source_scan_page") is not None
+            )
+            if is_recto_ill and r_obj is not None:
+                r_sp = int(r_obj["recto_source_scan_page"])
+                crop_ri = (
+                    int(r_obj["recto_source_row_index"])
+                    if r_obj.get("recto_source_row_index") is not None
+                    else r_idx
+                )
+            else:
+                r_sp = int((r_obj or {}).get("source_scan_page") or p_first)
+                crop_ri = (
+                    int(r_obj["source_row_index"])
+                    if r_obj and r_obj.get("source_row_index") is not None
+                    else r_idx
+                )
             crop_rel, _ = _ensure_crop_thumbnail(
                 out_dir=out_dir,
                 scans_dir=resolved_scans_dir,
                 scan_page=r_sp,
-                row_index=r_idx,
-                total_rows=max(1, len(tbl.get("rows") or [])),
+                row_index=crop_ri,
+                total_rows=page_row_count_by_scan.get(r_sp, max(1, len(tbl.get("rows") or []))),
                 col_index=c_idx,
                 n_cols=rep.n_columns,
                 kind="gutter",
@@ -2504,7 +2683,9 @@ def export_volume_release(
                     "row_label": str((r_obj or {}).get("row_label") or ""),
                     "raw": raw_ill,
                     "crop_relpath": crop_rel,
-                    "source_page_url": f"https://archive.org/details/{ia_id}/page/n{r_sp}",
+                    "source_page_url": _resolve_scan_url(
+                        r_sp, ia_id, url_by_scan=url_by_scan, item_url=item_url
+                    ),
                 }
             )
 
@@ -2519,7 +2700,15 @@ def export_volume_release(
 
     # Actionable verification queue CSV & structured indicator definitions/footnotes JSONL
     _write_verification_queue_csv(out_dir, unresolved_failures, illegible_items)
-    _write_indicator_definitions_jsonl(out_dir, ordered_records, assembled_tables, table_ids, ia_id)
+    _write_indicator_definitions_jsonl(
+        out_dir,
+        ordered_records,
+        assembled_tables,
+        table_ids,
+        ia_id,
+        url_by_scan=url_by_scan,
+        item_url=item_url,
+    )
 
     # Segregated multi-format PaddleOCR secondary verification corpus (release/paddle_ocr/)
     paddle_bundle = export_paddle_corpus(
@@ -2531,10 +2720,14 @@ def export_volume_release(
         ia_id=ia_id,
         volume_meta=meta,
         paddle_dir=resolved_paddle_dir,
+        healed_ledger=paddle_2d_healed,
+        source_url_by_scan=url_by_scan,
     )
 
     # Geography crosswalk CSV
-    geo_rows = _build_geography_entities(assembled_tables, table_ids, ia_id, meta)
+    geo_rows = _build_geography_entities(
+        assembled_tables, table_ids, ia_id, meta, url_by_scan=url_by_scan
+    )
     geo_path = out_dir / "geography_entities.csv"
     with geo_path.open("w", newline="", encoding="utf-8") as f:
         gw = csv.DictWriter(f, fieldnames=GEOGRAPHY_FIELDNAMES)
@@ -2553,6 +2746,12 @@ def export_volume_release(
     qwen_pages = sum(
         1 for r in ordered_records if "tier2_qwen4_max_nothink" in (r.get("tiers_used") or [])
     )
+    qwen_flash_pages = sum(
+        1 for r in ordered_records if "tier2_qwen38_flash" in (r.get("tiers_used") or [])
+    )
+    flash_pages = sum(
+        1 for r in ordered_records if "tier2_gemini_flash" in (r.get("tiers_used") or [])
+    )
     hydrogen_pages = sum(
         1 for r in ordered_records if "tier2_gemini_hydrogen" in (r.get("tiers_used") or [])
     )
@@ -2564,7 +2763,13 @@ def export_volume_release(
         for r in ordered_records
         if any(
             t in (r.get("tiers_used") or [])
-            for t in ("tier2_gemini_helium", "tier2_gemini_hydrogen", "tier2_qwen4_max_nothink")
+            for t in (
+                "tier2_gemini_flash",
+                "tier2_gemini_helium",
+                "tier2_gemini_hydrogen",
+                "tier2_qwen4_max_nothink",
+                "tier2_qwen38_flash",
+            )
         )
     )
     total_pass = sum(t["checks_passed"] for t in tables_manifest)
@@ -2578,6 +2783,8 @@ def export_volume_release(
         "tables_assembled": len(tables_manifest),
         "band_split_pages": band_split_pages,
         "backup_escalated_pages": backup_pages,
+        "flash_escalated_pages": flash_pages,
+        "qwen_flash_escalated_pages": qwen_flash_pages,
         "helium_escalated_pages": helium_pages,
         "hydrogen_escalated_pages": hydrogen_pages,
         "qwen_escalated_pages": qwen_pages,
@@ -2667,6 +2874,7 @@ def export_volume_release(
         spread_warnings=list(spread_warnings or []),
         page_continuity_warnings=list(page_continuity_warnings or []),
         cross_table_checks=list(cross_table_checks or []),
+        url_by_scan=url_by_scan,
     )
 
     # Standards metadata packages + release README + final MANIFEST.sha256
@@ -2726,6 +2934,7 @@ def export_volume_release(
                 {"name": "paddle-ocr-tables-parquet", "path": "paddle_ocr/paddle_tables.parquet", "profile": "tabular-data-resource", "format": "parquet", "mediatype": "application/vnd.apache.parquet"},
                 {"name": "paddle-witness-comparison-parquet", "path": "paddle_ocr/witness_comparison.parquet", "profile": "tabular-data-resource", "format": "parquet", "mediatype": "application/vnd.apache.parquet"},
                 {"name": "paddle-witness-comparison-csv", "path": "paddle_ocr/witness_comparison.csv", "format": "csv", "mediatype": "text/csv"},
+                {"name": "paddle-healed-cells-ledger", "path": "paddle_ocr/healed_cells_ledger.csv", "format": "csv", "mediatype": "text/csv"},
             ]
         )
     write_frictionless_datapackage(

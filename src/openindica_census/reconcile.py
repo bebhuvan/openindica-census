@@ -30,13 +30,16 @@ NON_ADDITIVE_HEADER_RE = re.compile(
     r"%|\b(?:percent(?:ages?|s)?|per\s+cent|rate|rates|ratio|ratios|average|averages|mean|"
     r"density|proportion|proportions|per\s+head|per\s+sq(?:uare)?|"
     r"per\s+(?:100|1,?000|mille)|"
-    r"on\s+total\s+(?:[a-z]+\s+){0,2}population)\b",
+    r"on\s+total\s+(?:[a-z]+\s+){0,2}population|"
+    r"(?:location|town|village|census|ward|block|enumerator|l\.?c\.?)\s+(?:code|no\.?|number)s?|"
+    r"(?:sl|sr|s)\.?\s*no\.?|serial|code)\b",
     re.IGNORECASE,
 )
 
 RS_A_P_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})\s+(\d{1,2})$", re.IGNORECASE)
 RS_A_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})$", re.IGNORECASE)
-A_G_A_RE = re.compile(r"^(-?\d[\d,]*)\s+(\d{1,2})\s+(\d{1,2})$")
+A_G_A_RE = re.compile(r"^(-?\d[\d,]*)\s+(\d{1,2})\s+(\d{1,2})([¼½¾]?)$")
+_FRAC_MAP = {"": 0.0, "¼": 0.25, "½": 0.5, "¾": 0.75}
 _PCT_SECTION_RE = re.compile(r"%|\b(?:percent(?:ages?|s)?|per\s+cent)\b", re.IGNORECASE)
 _NEW_TABLE_SECTION_RE = re.compile(r"^\s*(?:no\.?\s+[ivx\d]+|table|statement|form)\b", re.IGNORECASE)
 _DECIMAL_VAL_RE = re.compile(r"\d+[·.]\d+")
@@ -304,9 +307,15 @@ def parse_census_number(
     if is_area_aga:
         m_aga = A_G_A_RE.match(s_clean)
         if m_aga:
-            acres_str, g_str, a_str = m_aga.group(1), m_aga.group(2), m_aga.group(3)
-            gunthas, annas = int(g_str), int(a_str)
-            if 0 <= gunthas < 40 and 0 <= annas < 16:
+            acres_str, g_str, a_str, a_frac = (
+                m_aga.group(1),
+                m_aga.group(2),
+                m_aga.group(3),
+                m_aga.group(4),
+            )
+            gunthas = int(g_str)
+            annas = int(a_str) + _FRAC_MAP.get(a_frac, 0.0)
+            if 0 <= gunthas < 40 and 0.0 <= annas < 16.0:
                 acres = int(acres_str.replace(",", ""))
                 sign = -1 if acres_str.startswith("-") else 1
                 val = round(sign * (abs(acres) + gunthas / 40.0 + annas / 640.0), 6)
@@ -1520,9 +1529,12 @@ def _run_vertical_checks(
         p0, p1, p2 = non_sec_positions[k], non_sec_positions[k + 1], non_sec_positions[k + 2]
         r0, r1, r2 = rows[p0], rows[p1], rows[p2]
         rt0, rt1, rt2 = r0.get("row_type"), r1.get("row_type"), r2.get("row_type")
+        rt_tru_match = (
+            (rt0 == rt1 == rt2 and rt0 in ("data", "subtotal", "total", "grand_total"))
+            or (rt0 in ("subtotal", "total", "grand_total") and rt1 == "data" and rt2 == "data")
+        )
         if (
-            rt0 == rt1 == rt2
-            and rt0 in ("data", "subtotal", "total", "grand_total")
+            rt_tru_match
             and _tru_sector_token(r0) == "total"
             and _tru_sector_token(r1) == "rural"
             and _tru_sector_token(r2) == "urban"
@@ -2324,6 +2336,14 @@ def reconcile_cross_tables(
 
         # Order count buckets by column index in case an OCR typo altered one age label
         ordered_cnt = sorted(cnt_map.items(), key=lambda kv: kv[1][2])
+        cnt_buckets = [b for b, _ in ordered_cnt]
+        has_full_span = any(b.startswith("(0,") for b in cnt_buckets) and any(
+            b.endswith(",+inf)") for b in cnt_buckets
+        )
+        pct_vals_present = [p.value for _, p, _ in pct_entries if p.value is not None]
+        pct_sum_ok = bool(pct_vals_present) and (95.0 <= sum(pct_vals_present) <= 105.0)
+        if not (has_full_span or pct_sum_ok):
+            continue
         cnt_cells = [v[0] for _, v in ordered_cnt]
         cnt_tbl = ordered_cnt[0][1][1]
         pct_tbl = pct_entries[0][2]

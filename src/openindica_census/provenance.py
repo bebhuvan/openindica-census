@@ -897,7 +897,7 @@ def write_release_readme(
         "",
         "### For Quantitative Scholars (Stata, R, Python, SQL)",
         "- **`volume_tidy.parquet`** & **`csv_tidy/*.tidy.csv`** — Long-format cell table with ditto expansion, parsed numeric values (`Rs.a.p.` converted to decimal rupees), 6-way `verification_status`, and 1-click scan URLs.",
-        "- **`volume_tidy.dta`** — Stata 15 dataset with variable/value labels and extended missing codes (`.a` = nil/structural, `.b` = illegible, `.c` = straddled/spanned placeholder).",
+        "- **`volume_tidy.dta`** — Stata 15 dataset with variable/value labels and extended missing codes (`.a` = nil/structural, `.b` = illegible, `.c` = straddled/spanned placeholder, `.d` = unavailable `N.A.`, `.e` = not applicable).",
         "- **`volume.duckdb`** & **`volume.sqlite`** — Ready-to-query databases (`census_cells`, `tables_manifest`, `errata_ledger`, `geography_entities`, `pages`, plus SQLite FTS5 `pages_fts`).",
         "- **`errata_ledger.csv`** — Corroborated 19th/20th-century printer's errors (preserved verbatim in diplomatic outputs; never silently altered).",
         "- **`geography_entities.csv`** — Deduplicated administrative geography crosswalk (`entity_id`, division, collectorate/district, taluka/town).",
@@ -924,7 +924,7 @@ def write_release_readme(
         "```",
         "",
         "```stata",
-        "* Stata 15+ (preserves .a nil, .b illegible, .c straddled)",
+        "* Stata 15+ (preserves .a nil, .b illegible, .c straddled, .d N.A., .e not applicable)",
         "use volume_tidy.dta, clear",
         "tab verification_status",
         "```",
@@ -1252,7 +1252,7 @@ def write_ddi_codebook_xml(
         ("volume_tidy.parquet", "Apache Parquet (Zstd)", total_tidy_rows, len(fields), "Combined long-format reconciled census cell table."),
         ("volume.duckdb", "DuckDB Database", total_tidy_rows, len(fields), "Relational analytics database containing census_cells, tables_manifest, errata_ledger, geography_entities, and pages."),
         ("volume.sqlite", "SQLite 3 + FTS5", total_tidy_rows, len(fields), "Queryable archive with relational tables and SQLite FTS5 pages_fts full-text index."),
-        ("volume_tidy.dta", "Stata 15 (.dta)", total_tidy_rows, len(fields), "Stata dataset with variable/value labels and extended missing codes (.a nil, .b illegible, .c straddled)."),
+        ("volume_tidy.dta", "Stata 15 (.dta)", total_tidy_rows, len(fields), "Stata dataset with variable/value labels and extended missing codes (.a nil, .b illegible, .c straddled, .d unavailable N.A., .e not applicable)."),
     ]
     for idx, (fname, ftype, n_cases, n_vars, fcont) in enumerate(file_specs, start=1):
         fd = _ddi_el(root, "fileDscr", ID=f"F{idx}")
@@ -1302,7 +1302,13 @@ def write_ddi_codebook_xml(
             _ddi_el(cat, "catValu", str(ev))
             _ddi_el(cat, "labl", str(ev))
         if fname == "value_numeric":
-            for mcode, mlabel in ((".a", "nil / dotted leader / structural"), (".b", "illegible"), (".c", "straddled / spanned placeholder")):
+            for mcode, mlabel in (
+                (".a", "nil / dotted leader / structural"),
+                (".b", "illegible"),
+                (".c", "straddled / spanned placeholder"),
+                (".d", "unavailable (N.A.)"),
+                (".e", "not applicable"),
+            ):
                 cat = _ddi_el(var_el, "catgry", missing="Y")
                 _ddi_el(cat, "catValu", mcode)
                 _ddi_el(cat, "labl", mlabel)
