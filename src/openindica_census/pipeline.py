@@ -64,6 +64,9 @@ from openindica_census.prompts import (
 from openindica_census.reconcile import (
     ReconciliationReport,
     check_printed_page_continuity,
+    is_area_aga_column,
+    is_currency_column,
+    is_integer_count_column,
     parse_census_number,
     reconcile_cross_tables,
     reconcile_table,
@@ -330,7 +333,8 @@ def _ensure_highres_scan(
     if meta_file.is_file():
         try:
             vmeta = json.loads(meta_file.read_text(encoding="utf-8"))
-            local_pdf = ((vmeta.get("source") or {}).get("local_pdf_path") or "").strip()
+            src_meta = vmeta.get("source") or {}
+            local_pdf = str(src_meta.get("local_pdf_path") or "").strip()
             if local_pdf and Path(local_pdf).is_file():
                 from openindica_census.pdf_client import LocalPDFClient
 
@@ -340,6 +344,9 @@ def _ensure_highres_scan(
                     dest_dir=scans_dir,
                     width=3000,
                 ).local_path
+            item_url = str(src_meta.get("item_url") or "").strip()
+            if local_pdf or (item_url and "archive.org" not in item_url):
+                return fallback_path
         except (OSError, ValueError, RuntimeError):
             pass
     try:
@@ -395,6 +402,7 @@ def _match_crop_row_to_table_row(
     best_row: dict[str, Any] | None = None
     best_score = -1.0
     best_matches = 0
+    best_partial = 0.0
     best_cmp = 0
 
     for idx, cr in enumerate(non_sec):
@@ -413,6 +421,7 @@ def _match_crop_row_to_table_row(
 
         c_cells = [str(c).strip() for c in (cr.get("cells") or [])]
         matches = 0
+        partial_credit = 0.0
         n_cmp = 0
         if col_map:
             pairs = [
@@ -442,9 +451,15 @@ def _match_crop_row_to_table_row(
                     or (ptv.is_nil and pcv.is_nil)
                 ):
                     matches += 1
+                elif tv and cv:
+                    from difflib import SequenceMatcher
+
+                    sim = SequenceMatcher(None, tv, cv).ratio()
+                    if sim >= 0.70:
+                        partial_credit += 0.60 * sim
 
         if n_cmp > 0:
-            score += 2.0 * (matches / n_cmp)
+            score += 2.0 * ((matches + partial_credit) / n_cmp)
         if expected_pos is not None:
             score -= 0.03 * abs(idx - expected_pos)
 
@@ -452,11 +467,12 @@ def _match_crop_row_to_table_row(
             best_score = score
             best_row = cr
             best_matches = matches
+            best_partial = partial_credit
             best_cmp = n_cmp
 
     if best_row is None:
         return None
-    if is_generic and best_cmp >= 2 and best_matches == 0:
+    if is_generic and best_cmp >= 2 and best_matches == 0 and best_partial < 0.42:
         return None
     min_score = 0.85 if is_generic else 0.50
     return best_row if best_score >= min_score else None
@@ -498,15 +514,50 @@ def _map_crop_cols_to_table(
     if all(m >= 0 for m in mapped):
         return mapped
 
-    # Contiguous slice fallback using hint_cols
-    if hint_cols:
-        c_start = max(0, min(hint_cols) - 1)
-        if c_start + len(crop_cols) <= len(table_cols):
-            return list(range(c_start, c_start + len(crop_cols)))
+    # Contiguous slice fallback using hint_cols (matching crop_row_band's min(col_indices) - 2 slice)
+    if hint_cols and len(crop_cols) <= len(table_cols):
+        base_min = max(0, min(hint_cols) - (2 if len(table_cols) >= 15 else 1))
+        lo = max(0, base_min - 1)
+        hi = min(len(table_cols) - len(crop_cols), base_min + 2)
+        best_start = -1
+        best_hdr_score = -1e9
+        crop_leaves = [
+            str((cc.get("header_path") or [""])[-1]).strip().lower().rstrip(".")
+            for cc in crop_cols
+        ]
+        for cand_s in range(lo, hi + 1):
+            if not all(cand_s <= hc < cand_s + len(crop_cols) for hc in hint_cols):
+                continue
+            hdr_hits = 0.0
+            for off, clf in enumerate(crop_leaves):
+                tlf = (
+                    str((table_cols[cand_s + off].get("header_path") or [""])[-1])
+                    .strip()
+                    .lower()
+                    .rstrip(".")
+                )
+                if clf and tlf and (
+                    clf == tlf or (clf in ("total", "persons") and tlf in ("total", "persons"))
+                ):
+                    hdr_hits += 1.0
+            score = hdr_hits - 0.1 * abs(cand_s - base_min)
+            if score > best_hdr_score:
+                best_hdr_score = score
+                best_start = cand_s
+        if best_start >= 0:
+            return list(range(best_start, best_start + len(crop_cols)))
+        if base_min + len(crop_cols) <= len(table_cols):
+            return list(range(base_min, base_min + len(crop_cols)))
     return []
 
 
-def _stamp_healed_col(row: dict[str, Any], col_idx: int, crop_rel: str = "") -> None:
+def _stamp_healed_col(
+    row: dict[str, Any], col_idx: int, crop_rel: str = "", old_val: str | None = None
+) -> None:
+    if old_val is not None:
+        pre = dict(row.get("pre_heal_cells") or {})
+        pre.setdefault(str(col_idx), old_val)
+        row["pre_heal_cells"] = pre
     healed = list(row.get("healed_cols") or [])
     if col_idx not in healed:
         healed.append(col_idx)
@@ -1577,8 +1628,9 @@ def _build_half_crop_plan(
     page_rec: dict[str, Any],
     scans_dir: Path,
     pages_dir: Path,
+    explicit_local_ridxs: list[int] | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve local row/column coordinates and scan path for one half of a check failure."""
+    """Resolve local row/column coordinates and scan path for one half/page-cluster of a check failure."""
     page_ext = page_rec.get("extraction") or {}
     page_rows = page_ext.get("rows") or []
     page_non_sec = [r for r in page_rows if r.get("row_type") != "section_header"]
@@ -1586,8 +1638,6 @@ def _build_half_crop_plan(
         int(r.get("row_index", i)): pos for pos, (i, r) in enumerate(enumerate(page_non_sec))
     }
     page_rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(page_rows)}
-    if src_ri not in page_rows_by_idx:
-        return None
 
     local_cols = page_ext.get("columns") or []
     if len(local_cols) == len(cols):
@@ -1608,21 +1658,32 @@ def _build_half_crop_plan(
     if not local_col_indices:
         return None
 
-    target_local_ridxs = [src_ri]
-    if chk.row_indices and len(chk.row_indices) <= 10:
-        for c_ri in chk.row_indices:
-            cr_obj = rows_by_idx.get(c_ri)
-            if not cr_obj:
-                continue
-            if is_recto_target:
-                if (
-                    cr_obj.get("recto_source_scan_page") == row_sp
-                    and cr_obj.get("recto_source_row_index") is not None
-                ):
-                    target_local_ridxs.append(int(cr_obj["recto_source_row_index"]))
-            elif int(cr_obj.get("source_scan_page") or default_sp) == row_sp:
-                target_local_ridxs.append(int(cr_obj.get("source_row_index", c_ri)))
-    target_local_ridxs = sorted(set(target_local_ridxs))
+    if explicit_local_ridxs is not None:
+        target_local_ridxs = sorted({int(ri) for ri in explicit_local_ridxs if int(ri) in page_rows_by_idx})
+    else:
+        if src_ri not in page_rows_by_idx:
+            return None
+        target_local_ridxs = [src_ri]
+        if chk.row_indices and len(chk.row_indices) <= 16:
+            for c_ri in chk.row_indices:
+                cr_obj = rows_by_idx.get(c_ri)
+                if not cr_obj:
+                    continue
+                if is_recto_target:
+                    if (
+                        cr_obj.get("recto_source_scan_page") == row_sp
+                        and cr_obj.get("recto_source_row_index") is not None
+                    ):
+                        target_local_ridxs.append(int(cr_obj["recto_source_row_index"]))
+                elif int(cr_obj.get("source_scan_page") or default_sp) == row_sp:
+                    target_local_ridxs.append(int(cr_obj.get("source_row_index", c_ri)))
+        target_local_ridxs = sorted(set(target_local_ridxs))
+
+    if not target_local_ridxs:
+        return None
+    if src_ri not in page_rows_by_idx:
+        src_ri = target_local_ridxs[0]
+
     pos_list = sorted({page_pos_by_ridx[ri] for ri in target_local_ridxs if ri in page_pos_by_ridx})
     if not pos_list:
         return None
@@ -1692,10 +1753,18 @@ def _apply_safe_crop_diff_edits(
             if c_idx < 0 or c_idx >= len(c_cells):
                 agreed_all = False
                 continue
+            col_meta = local_cols[lci] if 0 <= lci < len(local_cols) else {}
+            is_curr = is_currency_column(col_meta)
+            is_aga = is_area_aga_column(col_meta)
+            is_int_cnt = is_integer_count_column(col_meta)
             cv = str(c_cells[c_idx]).strip()
             ov = str(orig_cells[lci]).strip() if lci < len(orig_cells) else ""
-            cv_num = parse_census_number(cv).value
-            ov_num = parse_census_number(ov).value
+            cv_num = parse_census_number(
+                cv, is_currency=is_curr, is_area_aga=is_aga, is_integer_count=is_int_cnt
+            ).value
+            ov_num = parse_census_number(
+                ov, is_currency=is_curr, is_area_aga=is_aga, is_integer_count=is_int_cnt
+            ).value
             if cv_num is None:
                 agreed_all = False
                 continue
@@ -1714,7 +1783,7 @@ def _commit_healed_edits(
     *,
     require_strict_reduce: bool = True,
 ) -> bool:
-    """Apply crop-derived OCR slip fixes only if they do not regress page math checks."""
+    """Apply crop-derived OCR slip fixes only if they do not regress single-page math checks."""
     if not edits:
         return False
     page_rec = plan["page_rec"]
@@ -1738,8 +1807,9 @@ def _commit_healed_edits(
     for l_ri, lci, new_val in edits:
         orig_r = page_rows_by_idx.get(l_ri)
         if orig_r and 0 <= lci < len(orig_r.get("cells") or []):
+            old_val = str(orig_r["cells"][lci])
             orig_r["cells"][lci] = new_val
-            _stamp_healed_col(orig_r, lci, crop_rel)
+            _stamp_healed_col(orig_r, lci, crop_rel, old_val=old_val)
 
     page_rec["reconciliation"] = reconcile_table(page_ext).to_dict()
     page_ext["healed_coords"] = sorted(
@@ -1754,6 +1824,31 @@ def _commit_healed_edits(
         json.dumps(page_rec, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     return True
+
+
+def _cluster_local_row_indices(
+    local_ridxs: list[int],
+    page_rec: dict[str, Any],
+) -> list[list[int]]:
+    """Split non-contiguous row indices on a single scan page into tight zoomed-crop clusters."""
+    if len(local_ridxs) <= 1:
+        return [sorted(set(local_ridxs))] if local_ridxs else []
+    page_rows = (page_rec.get("extraction") or {}).get("rows") or []
+    non_sec = [r for r in page_rows if r.get("row_type") != "section_header"]
+    pos_by_ri = {int(r.get("row_index", i)): pos for pos, (i, r) in enumerate(enumerate(non_sec))}
+    ordered = sorted(set(local_ridxs), key=lambda ri: (pos_by_ri.get(ri, ri), ri))
+    clusters: list[list[int]] = [[ordered[0]]]
+    for ri in ordered[1:]:
+        prev_ri = clusters[-1][-1]
+        first_ri = clusters[-1][0]
+        p_cur = pos_by_ri.get(ri, ri)
+        p_prev = pos_by_ri.get(prev_ri, prev_ri)
+        p_first = pos_by_ri.get(first_ri, first_ri)
+        if (p_cur - p_prev > 4) or (p_cur - p_first > 11):
+            clusters.append([ri])
+        else:
+            clusters[-1].append(ri)
+    return clusters
 
 
 def _load_cached_raw_extraction(
@@ -1778,6 +1873,29 @@ def _load_cached_raw_extraction(
     return True, tbl, str(data.get("model") or "")
 
 
+def _check_has_orthogonal_cell_ambiguity(chk: Any, all_checks: list[Any]) -> bool:
+    """Return True if `chk` shares a `(row, col)` cell with an orthogonal failure of equal `|diff|`."""
+    if chk.row_index is None or chk.diff is None:
+        return False
+    live_is_vert = bool(chk.row_indices)
+    live_rows = {int(chk.row_index), *(int(r) for r in (chk.row_indices or []))}
+    live_cols = {int(c) for c in (chk.col_indices or [])}
+    for ochk in all_checks:
+        if ochk.status != "fail" or ochk.row_index is None or ochk.diff is None:
+            continue
+        if bool(ochk.row_indices) == live_is_vert:
+            continue
+        o_rows = {int(ochk.row_index), *(int(r) for r in (ochk.row_indices or []))}
+        o_cols = {int(c) for c in (ochk.col_indices or [])}
+        if (
+            (live_rows & o_rows)
+            and (live_cols & o_cols)
+            and abs(abs(float(chk.diff)) - abs(float(ochk.diff))) <= 1e-4
+        ):
+            return True
+    return False
+
+
 def _errata_col_sig(pos_list: list[int], local_col_indices: list[int]) -> str:
     raw = f"{pos_list}|{local_col_indices}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
@@ -1797,20 +1915,119 @@ def _verify_errata_with_zoomed_crops(
     workers: int = 4,
     overwrite: bool = False,
 ) -> None:
-    """Two-stage zoomed errata corroboration ($0.001 Ember first -> backup witness only when needed).
+    """Two-stage blind zoomed-crop adjudication & errata corroboration.
 
-    Collision-free raw/crop keys include a hash of `(pos_list, local_col_indices)`. Reuses on-disk
-    `stage1/raw/` payloads on resume (preventing double-billing), runs concurrently across `workers`,
-    and flushes every modified `pages/nXXXX.json` so `cost_usd` and `crops` are never lost.
+    - Stage A ($0.001 `muse-ember-1.1`) and Stage B (cross-family independent witness:
+      `gemini-3.8-flash`, `gemini-4-hydrogen`, or `qwen`) read zoomed high-res crops 100% blindly
+      (never receiving expected/computed values).
+    - Candidate crop readings are committed to `pages/nXXXX.json` iff they strictly reduce
+      `reconcile_table` failures on the assembled stitched table without regressing single-page
+      checks or row widths (enabling recto half-page & multi-page top-down vertical heals).
+    - `confirmed_source_print_error` is emitted iff every participating cell of the check was
+      covered by zoomed crops AND both independent VLM families agreed on the printed digits.
     """
     resolved_backup = _resolve_backup_model(backup_model)
-    if resolved_backup == "none":
+    if resolved_backup == "none" or not ordered_records:
         return
+
+    meta_lock = threading.Lock()
+    commit_lock = threading.Lock()
+    key_locks: dict[tuple[Any, ...], threading.Lock] = {}
+    page_locks: dict[int, threading.Lock] = {}
+    dirty_pages: set[int] = set()
+
+    def _mark_dirty(sp: int) -> None:
+        with meta_lock:
+            dirty_pages.add(sp)
+
+    # Ensure Stage 1 records reflect deterministic coercion (e.g. staggered (a)/(b) area block alignment)
+    # before assembling stitched tables so Stage 1 and Stage 2 row coordinates match 1-to-1.
+    for rec in ordered_records:
+        sp_int = int(rec["scan_page"])
+        raw_ext = rec.get("extraction")
+        if not raw_ext:
+            continue
+        ext_coerced, _pp_log = validate_and_coerce_extraction(raw_ext, schema)
+        if raw_ext.get("source_scan_pages"):
+            ext_coerced["source_scan_pages"] = list(raw_ext["source_scan_pages"])
+        else:
+            ext_coerced["source_scan_pages"] = [sp_int]
+        if raw_ext.get("healed_coords"):
+            ext_coerced["healed_coords"] = list(raw_ext["healed_coords"])
+        old_rows = raw_ext.get("rows") or []
+        for idx, new_r in enumerate(ext_coerced.get("rows") or []):
+            if idx < len(old_rows):
+                if old_rows[idx].get("healed_cols"):
+                    new_r["healed_cols"] = list(old_rows[idx]["healed_cols"])
+                if old_rows[idx].get("crop_provenance_ref"):
+                    new_r["crop_provenance_ref"] = old_rows[idx]["crop_provenance_ref"]
+                if old_rows[idx].get("pre_heal_cells"):
+                    new_r["pre_heal_cells"] = dict(old_rows[idx]["pre_heal_cells"])
+        if ext_coerced.get("rows") != old_rows:
+            rec["extraction"] = ext_coerced
+            rec["reconciliation"] = reconcile_table(ext_coerced).to_dict()
+            _mark_dirty(sp_int)
+        else:
+            rec["extraction"] = ext_coerced
 
     rec_by_scan = {int(r["scan_page"]): r for r in ordered_records}
     assembled, _ = _assemble_tables_from_records(
         ordered_records, stitch_continuations=stitch_continuations
     )
+
+    # Prune stale `confirmed_errata` on disk whose check no longer fails post-Layer-1/stitching
+    active_local_err_sigs: set[tuple[int, int, str, tuple[int, ...]]] = set()
+    for tbl in assembled:
+        rep_init = reconcile_table(tbl)
+        if rep_init.failed == 0:
+            continue
+        t_rows = tbl.get("rows") or []
+        t_rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(t_rows)}
+        t_scans = tbl.get("source_scan_pages") or [ordered_records[0]["scan_page"]]
+        def_sp = int(t_scans[0])
+        for chk in rep_init.checks:
+            if (
+                chk.status != "fail"
+                or chk.row_index is None
+                or _check_has_orthogonal_cell_ambiguity(chk, rep_init.checks)
+            ):
+                continue
+            ro = t_rows_by_idx.get(int(chk.row_index))
+            if ro is None:
+                continue
+            ctup = tuple(int(c) for c in (chk.col_indices or []))
+            v_sp = int(ro.get("source_scan_page") or def_sp)
+            v_ri = int(ro.get("source_row_index", chk.row_index))
+            active_local_err_sigs.add((v_sp, v_ri, str(chk.rule), ctup))
+            if ro.get("recto_source_scan_page") is not None and ro.get("recto_source_row_index") is not None:
+                active_local_err_sigs.add(
+                    (
+                        int(ro["recto_source_scan_page"]),
+                        int(ro["recto_source_row_index"]),
+                        str(chk.rule),
+                        ctup,
+                    )
+                )
+
+    for sp_int, prec in rec_by_scan.items():
+        old_errs = prec.get("confirmed_errata") or []
+        if not old_errs:
+            continue
+        kept_errs = [
+            e
+            for e in old_errs
+            if (
+                int(e.get("scan_page", sp_int)),
+                int(e.get("source_row_index", e.get("row_index", -1))),
+                str(e.get("rule") or ""),
+                tuple(int(c) for c in (e.get("col_indices") or [])),
+            )
+            in active_local_err_sigs
+        ]
+        if len(kept_errs) != len(old_errs):
+            prec["confirmed_errata"] = kept_errs
+            _mark_dirty(sp_int)
+
     sys_prompt = load_prompt("census_system_v2")
     crop_prompt = load_prompt("census_crop_verify_v1")
     crop_prov = prompt_provenance("census_crop_verify_v1")
@@ -1822,6 +2039,12 @@ def _verify_errata_with_zoomed_crops(
     use_hydrogen = resolved_backup == "hydrogen" and has_gemini
     use_qwen = resolved_backup in ("qwen", "qwen-flash") and has_qwen
     if not (use_flash or use_helium or use_hydrogen or use_qwen):
+        for sp in sorted(dirty_pages):
+            prec = rec_by_scan.get(sp)
+            if prec is not None:
+                (pages_dir / f"n{sp:04d}.json").write_text(
+                    json.dumps(prec, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
         logger.warning(
             "Skipping Stage-1 zoomed errata verification for backup=%s: required API key is not set.",
             resolved_backup,
@@ -1838,9 +2061,17 @@ def _verify_errata_with_zoomed_crops(
         cols = tbl.get("columns") or []
         rows = tbl.get("rows") or []
         rows_by_idx = {int(r.get("row_index", idx)): r for idx, r in enumerate(rows)}
-        tbl_scans = tbl.get("source_scan_pages") or []
-        default_sp = int(tbl_scans[0]) if tbl_scans else int(ordered_records[0]["scan_page"])
+        tbl_scans = [int(sp) for sp in (tbl.get("source_scan_pages") or [ordered_records[0]["scan_page"]])]
+        default_sp = int(tbl_scans[0])
+        tbl_scan_set = set(tbl_scans)
+        tbl_records = [r for r in ordered_records if int(r["scan_page"]) in tbl_scan_set]
         table_id = f"{ia_id}_t{tbl_idx:03d}_n{default_sp:04d}"
+
+        horiz_fail_rows = {
+            int(c.row_index)
+            for c in rep.checks
+            if c.status == "fail" and not c.row_indices and c.row_index is not None
+        }
 
         inspected_checks: set[tuple[str, int, tuple[int, ...]]] = set()
         for chk in rep.checks:
@@ -1850,19 +2081,24 @@ def _verify_errata_with_zoomed_crops(
             if r_obj is None:
                 continue
 
-            chk_sig = (chk.rule, int(chk.row_index), tuple(chk.col_indices))
+            chk_sig = (str(chk.rule), int(chk.row_index), tuple(int(c) for c in chk.col_indices))
             if chk_sig in inspected_checks:
                 continue
             inspected_checks.add(chk_sig)
 
-            verso_sp = int(r_obj.get("source_scan_page") or default_sp)
-            verso_ri = int(r_obj.get("source_row_index", chk.row_index))
-            recto_sp_raw = r_obj.get("recto_source_scan_page")
-            recto_ri_raw = r_obj.get("recto_source_row_index")
-            recto_sp = int(recto_sp_raw) if recto_sp_raw is not None else None
-            recto_ri = int(recto_ri_raw) if recto_ri_raw is not None else None
+            if not chk.row_indices:
+                part_stitched_rows = [int(chk.row_index)]
+                all_rows_covered = True
+            elif len(chk.row_indices) <= 16:
+                part_stitched_rows = sorted(
+                    {int(chk.row_index), *(int(ri) for ri in chk.row_indices)}
+                )
+                all_rows_covered = True
+            else:
+                suspects = [int(ri) for ri in chk.row_indices if int(ri) in horiz_fail_rows]
+                part_stitched_rows = sorted({int(chk.row_index), *suspects[:15]})
+                all_rows_covered = False
 
-            half_targets: list[tuple[int, int, list[int], bool]] = []
             verso_cols = [
                 ci
                 for ci in chk.col_indices
@@ -1873,62 +2109,119 @@ def _verify_errata_with_zoomed_crops(
                 for ci in chk.col_indices
                 if 0 <= ci < len(cols) and cols[ci].get("spread_half") == "recto"
             ]
-            if verso_cols:
-                half_targets.append((verso_sp, verso_ri, verso_cols, False))
-            if recto_cols and recto_sp is not None and recto_ri is not None:
-                half_targets.append((recto_sp, recto_ri, recto_cols, True))
-            if not half_targets:
-                half_targets.append((verso_sp, verso_ri, list(chk.col_indices), False))
+            if not verso_cols and not recto_cols:
+                verso_cols = list(chk.col_indices)
+
+            # Group participating stitched rows onto `(scan_page, is_recto, target_cols)` buckets
+            bucket_ridxs: dict[tuple[int, bool, tuple[int, ...]], list[int]] = {}
+            bucket_order: list[tuple[int, bool, tuple[int, ...]]] = []
+            for st_ri in part_stitched_rows:
+                cr_obj = rows_by_idx.get(st_ri)
+                if cr_obj is None:
+                    all_rows_covered = False
+                    continue
+                if verso_cols:
+                    v_sp = int(cr_obj.get("source_scan_page") or default_sp)
+                    v_ri = int(cr_obj.get("source_row_index", st_ri))
+                    bkey = (v_sp, False, tuple(verso_cols))
+                    if bkey not in bucket_ridxs:
+                        bucket_ridxs[bkey] = []
+                        bucket_order.append(bkey)
+                    bucket_ridxs[bkey].append(v_ri)
+                if recto_cols:
+                    r_sp_raw = cr_obj.get("recto_source_scan_page")
+                    r_ri_raw = cr_obj.get("recto_source_row_index")
+                    if r_sp_raw is not None and r_ri_raw is not None:
+                        bkey_r = (int(r_sp_raw), True, tuple(recto_cols))
+                        if bkey_r not in bucket_ridxs:
+                            bucket_ridxs[bkey_r] = []
+                            bucket_order.append(bkey_r)
+                        bucket_ridxs[bkey_r].append(int(r_ri_raw))
+                    else:
+                        all_rows_covered = False
 
             plans: list[dict[str, Any]] = []
+            plan_is_recto: list[bool] = []
             missing_plan = False
-            for r_sp, s_ri, t_cols, is_r in half_targets:
+            sum_verso_sp = int(r_obj.get("source_scan_page") or default_sp)
+            sum_verso_ri = int(r_obj.get("source_row_index", chk.row_index))
+            sum_recto_sp = (
+                int(r_obj["recto_source_scan_page"])
+                if r_obj.get("recto_source_scan_page") is not None
+                else None
+            )
+            sum_recto_ri = (
+                int(r_obj["recto_source_row_index"])
+                if r_obj.get("recto_source_row_index") is not None
+                else None
+            )
+
+            for r_sp, is_r, t_cols_tup in bucket_order:
                 prec = rec_by_scan.get(r_sp)
                 if prec is None:
                     missing_plan = True
                     break
-                pl = _build_half_crop_plan(
-                    ia_id=ia_id,
-                    chk=chk,
-                    rows_by_idx=rows_by_idx,
-                    cols=cols,
-                    default_sp=default_sp,
-                    row_sp=r_sp,
-                    src_ri=s_ri,
-                    target_stitched_cols=t_cols,
-                    is_recto_target=is_r,
-                    page_rec=prec,
-                    scans_dir=scans_dir,
-                    pages_dir=pages_dir,
-                )
-                if pl is None:
-                    missing_plan = True
+                clusters = _cluster_local_row_indices(bucket_ridxs[(r_sp, is_r, t_cols_tup)], prec)
+                for cl_ridxs in clusters:
+                    anchor_ri = cl_ridxs[0]
+                    if is_r and sum_recto_sp == r_sp and sum_recto_ri in cl_ridxs:
+                        anchor_ri = int(sum_recto_ri)
+                    elif (not is_r) and sum_verso_sp == r_sp and sum_verso_ri in cl_ridxs:
+                        anchor_ri = sum_verso_ri
+                    pl = _build_half_crop_plan(
+                        ia_id=ia_id,
+                        chk=chk,
+                        rows_by_idx=rows_by_idx,
+                        cols=cols,
+                        default_sp=default_sp,
+                        row_sp=r_sp,
+                        src_ri=anchor_ri,
+                        target_stitched_cols=list(t_cols_tup),
+                        is_recto_target=is_r,
+                        page_rec=prec,
+                        scans_dir=scans_dir,
+                        pages_dir=pages_dir,
+                        explicit_local_ridxs=cl_ridxs,
+                    )
+                    if pl is None:
+                        missing_plan = True
+                        break
+                    pl["col_sig"] = _errata_col_sig(pl["pos_list"], pl["local_col_indices"])
+                    pl["is_recto_target"] = is_r
+                    plans.append(pl)
+                    plan_is_recto.append(is_r)
+                if missing_plan:
                     break
-                pl["col_sig"] = _errata_col_sig(pl["pos_list"], pl["local_col_indices"])
-                plans.append(pl)
+
             if missing_plan or not plans:
                 continue
 
             work_items.append(
                 {
                     "table_id": table_id,
+                    "default_sp": default_sp,
+                    "tbl_records": tbl_records,
                     "cols": cols,
                     "chk": chk,
+                    "chk_sig": chk_sig,
                     "r_obj": r_obj,
-                    "half_targets": half_targets,
                     "plans": plans,
+                    "plan_is_recto": plan_is_recto,
+                    "all_rows_covered": all_rows_covered,
                 }
             )
 
     if not work_items:
+        for sp in sorted(dirty_pages):
+            prec = rec_by_scan.get(sp)
+            if prec is not None:
+                (pages_dir / f"n{sp:04d}.json").write_text(
+                    json.dumps(prec, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
         return
 
     ember_cache: dict[tuple[Any, ...], tuple[Any, CropSpec, dict[str, Any] | None, str]] = {}
     ind_cache: dict[tuple[Any, ...], tuple[dict[str, Any] | None, str]] = {}
-    meta_lock = threading.Lock()
-    key_locks: dict[tuple[Any, ...], threading.Lock] = {}
-    page_locks: dict[int, threading.Lock] = {}
-    dirty_pages: set[int] = set()
 
     def _get_key_lock(ckey: tuple[Any, ...]) -> threading.Lock:
         with meta_lock:
@@ -1946,16 +2239,125 @@ def _verify_errata_with_zoomed_crops(
                 page_locks[sp] = lk
             return lk
 
-    def _mark_dirty(sp: int) -> None:
-        with meta_lock:
-            dirty_pages.add(sp)
-
     def _append_crop_once(prec: dict[str, Any], spec_dict: dict[str, Any]) -> None:
         crops_list = (prec.get("image_provenance") or {}).setdefault("crops", [])
         cid = spec_dict.get("crop_id")
         csha = spec_dict.get("crop_image_sha256")
         if not any(c.get("crop_id") == cid and c.get("crop_image_sha256") == csha for c in crops_list):
             crops_list.append(spec_dict)
+
+    def _current_failed_check(
+        tbl_records: list[dict[str, Any]],
+        default_sp: int,
+        chk_sig: tuple[str, int, tuple[int, ...]],
+    ) -> tuple[Any | None, bool]:
+        """Return `(live_failed_check, has_orthogonal_single_cell_ambiguity)`."""
+        with commit_lock:
+            cur_tables, _ = _assemble_tables_from_records(
+                tbl_records, stitch_continuations=stitch_continuations
+            )
+            for ct in cur_tables:
+                cscans = ct.get("source_scan_pages") or []
+                if cscans and int(cscans[0]) != default_sp and len(cur_tables) > 1:
+                    continue
+                crep = reconcile_table(ct)
+                found = None
+                for cchk in crep.checks:
+                    if (
+                        cchk.status == "fail"
+                        and cchk.row_index is not None
+                        and (
+                            str(cchk.rule),
+                            int(cchk.row_index),
+                            tuple(int(c) for c in cchk.col_indices),
+                        )
+                        == chk_sig
+                    ):
+                        found = cchk
+                        break
+                if found is None:
+                    continue
+                return found, _check_has_orthogonal_cell_ambiguity(found, crep.checks)
+            return None, False
+
+    def _try_commit_stitched_edits(
+        tbl_records: list[dict[str, Any]],
+        plan_edits_list: list[tuple[dict[str, Any], list[tuple[int, int, str]], str]],
+        tier_tag: str,
+    ) -> bool:
+        active = [(pl, eds, crel) for pl, eds, crel in plan_edits_list if eds]
+        if not active:
+            return False
+        with commit_lock:
+            base_tables, _ = _assemble_tables_from_records(
+                tbl_records, stitch_continuations=stitch_continuations
+            )
+            base_reps = [reconcile_table(t) for t in base_tables]
+            base_failed = sum(r.failed for r in base_reps)
+            base_wm = sum(len(r.width_mismatches) for r in base_reps)
+
+            cand_records = json.loads(json.dumps(tbl_records))
+            cand_by_sp = {int(r["scan_page"]): r for r in cand_records}
+            affected_sps: set[int] = set()
+            for pl, eds, _ in active:
+                r_sp = int(pl["row_sp"])
+                affected_sps.add(r_sp)
+                crec = cand_by_sp.get(r_sp)
+                if crec is None:
+                    return False
+                crows = (crec.get("extraction") or {}).get("rows") or []
+                cby_idx = {int(r.get("row_index", i)): r for i, r in enumerate(crows)}
+                for l_ri, lci, new_val in eds:
+                    cr = cby_idx.get(l_ri)
+                    if cr and 0 <= lci < len(cr.get("cells") or []):
+                        cr["cells"][lci] = new_val
+
+            # Never regress single-page self-contained checks either
+            for r_sp in affected_sps:
+                base_p_rep = reconcile_table(rec_by_scan[r_sp]["extraction"])
+                cand_p_rep = reconcile_table(cand_by_sp[r_sp]["extraction"])
+                if cand_p_rep.failed > base_p_rep.failed or len(cand_p_rep.width_mismatches) > len(
+                    base_p_rep.width_mismatches
+                ):
+                    return False
+
+            cand_tables, _ = _assemble_tables_from_records(
+                cand_records, stitch_continuations=stitch_continuations
+            )
+            cand_reps = [reconcile_table(t) for t in cand_tables]
+            cand_failed = sum(r.failed for r in cand_reps)
+            cand_wm = sum(len(r.width_mismatches) for r in cand_reps)
+            if cand_failed >= base_failed or cand_wm > base_wm:
+                return False
+
+            # Strictly improves assembled stitched table reconciliation -> commit to live records!
+            for pl, eds, crel in active:
+                r_sp = int(pl["row_sp"])
+                with _get_page_lock(r_sp):
+                    p_rec = pl["page_rec"]
+                    p_ext = pl["page_ext"]
+                    p_rows_by_idx = pl["page_rows_by_idx"]
+                    for l_ri, lci, new_val in eds:
+                        orig_r = p_rows_by_idx.get(l_ri)
+                        if orig_r and 0 <= lci < len(orig_r.get("cells") or []):
+                            old_val = str(orig_r["cells"][lci])
+                            orig_r["cells"][lci] = new_val
+                            _stamp_healed_col(orig_r, lci, crel, old_val=old_val)
+                    p_rec["reconciliation"] = reconcile_table(p_ext).to_dict()
+                    p_ext["healed_coords"] = sorted(
+                        [
+                            [int(r.get("row_index", idx)), int(ci)]
+                            for idx, r in enumerate(pl["page_rows"])
+                            for ci in (r.get("healed_cols") or [])
+                        ]
+                    )
+                    if tier_tag and tier_tag not in (p_rec.get("tiers_used") or []):
+                        p_rec.setdefault("tiers_used", []).append(tier_tag)
+                    (pages_dir / f"n{r_sp:04d}.json").write_text(
+                        json.dumps(p_rec, indent=2, ensure_ascii=False), encoding="utf-8"
+                    )
+                _mark_dirty(r_sp)
+            return True
 
     with MuseEmberClient() as ember:
         qwen = (
@@ -1973,15 +2375,23 @@ def _verify_errata_with_zoomed_crops(
 
         def _process_item(item: dict[str, Any]) -> None:
             table_id: str = item["table_id"]
+            default_sp: int = item["default_sp"]
+            tbl_records: list[dict[str, Any]] = item["tbl_records"]
             cols: list[dict[str, Any]] = item["cols"]
             chk = item["chk"]
+            chk_sig: tuple[str, int, tuple[int, ...]] = item["chk_sig"]
             r_obj: dict[str, Any] = item["r_obj"]
-            half_targets = item["half_targets"]
             plans: list[dict[str, Any]] = item["plans"]
+            plan_is_recto: list[bool] = item["plan_is_recto"]
+            all_rows_covered: bool = item["all_rows_covered"]
 
-            # Stage A: Fast Ember zoomed crop across all participating halves ($0.001)
+            # Skip immediately if an earlier overlapping check already healed the shared cell!
+            if _current_failed_check(tbl_records, default_sp, chk_sig)[0] is None:
+                return
+
+            # Stage A: Fast Ember zoomed crop across all participating halves/clusters ($0.001)
             ember_evals: list[
-                tuple[dict[str, Any], CropSpec, dict[str, Any], str, bool, list[tuple[int, int, str]]]
+                tuple[dict[str, Any], CropSpec, dict[str, Any] | None, str, bool, list[tuple[int, int, str]]]
             ] = []
             healed_in_stage_a = False
             all_ember_agreed = True
@@ -2042,35 +2452,49 @@ def _verify_errata_with_zoomed_crops(
 
                 if e_tbl is None:
                     all_ember_agreed = False
-                    break
+                    ember_evals.append((pl, spec, None, e_model, False, []))
+                    continue
 
                 with _get_page_lock(r_sp):
                     agreed_orig, has_diffs, pending = _apply_safe_crop_diff_edits(
                         pl, e_tbl, spec.crop_image_path
                     )
-                    if has_diffs:
-                        is_single_half = len(plans) == 1
-                        if _commit_healed_edits(
-                            pl,
-                            pending,
-                            spec.crop_image_path,
-                            pages_dir,
-                            require_strict_reduce=is_single_half,
-                        ):
-                            _mark_dirty(r_sp)
-                            healed_in_stage_a = True
-                            all_ember_agreed = False
-                            break
+                if has_diffs and _try_commit_stitched_edits(
+                    tbl_records,
+                    [(pl, pending, spec.crop_image_path)],
+                    "tier1d_zoomed_crop_heal",
+                ):
+                    healed_in_stage_a = True
+                    all_ember_agreed = False
+                    break
                 if not agreed_orig:
                     all_ember_agreed = False
                 ember_evals.append((pl, spec, e_tbl, e_model, agreed_orig, pending))
 
-            if healed_in_stage_a or not all_ember_agreed or len(ember_evals) != len(plans):
+            if healed_in_stage_a:
                 return
 
-            # Stage B: Independent witness (Helium / Hydrogen / Qwen) ONLY when ALL halves confirmed anomaly
+            # If multiple halves/clusters had pending diffs that only close the check together, test combined!
+            combined_a = [
+                (pl, pend, spec.crop_image_path)
+                for pl, spec, _et, _em, _ag, pend in ember_evals
+                if pend
+            ]
+            if len(combined_a) >= 2 and _try_commit_stitched_edits(
+                tbl_records, combined_a, "tier1d_zoomed_crop_heal"
+            ):
+                return
+
+            if _current_failed_check(tbl_records, default_sp, chk_sig)[0] is None:
+                return
+
+            # Stage B: Independent cross-family blind witness (Flash / Helium / Hydrogen / Qwen).
+            # Runs both to rescue cells where Ember repeated its 1-digit bias AND to corroborate print errors.
             ind_agreed_all = True
             ind_model_name = ""
+            ind_evals: list[tuple[dict[str, Any], CropSpec, bool, list[tuple[int, int, str]]]] = []
+            healed_in_stage_b = False
+
             for pl, spec, _e_tbl, _, _, _ in ember_evals:
                 ckey = pl["cache_key"]
                 r_sp = int(pl["row_sp"])
@@ -2092,7 +2516,9 @@ def _verify_errata_with_zoomed_crops(
                         if found_disk:
                             i_tbl = cached_tbl
                             ind_model_name = cached_model or (
-                                qwen.model if qwen is not None else (gemini.model if gemini is not None else resolved_backup)
+                                qwen.model
+                                if qwen is not None
+                                else (gemini.model if gemini is not None else resolved_backup)
                             )
                         else:
                             if qwen is not None:
@@ -2109,6 +2535,7 @@ def _verify_errata_with_zoomed_crops(
                                 )
                             _save_raw_payload(raw_dir, r_sp, ind_tag, res_ind, crop_prov)
                             with _get_page_lock(r_sp):
+                                _append_crop_once(prec, spec.to_dict())
                                 prec["cost_usd"] = round(
                                     float(prec.get("cost_usd", 0.0)) + res_ind.cost_usd, 6
                                 )
@@ -2121,26 +2548,58 @@ def _verify_errata_with_zoomed_crops(
 
                 if i_tbl is None:
                     ind_agreed_all = False
-                    break
+                    ind_evals.append((pl, spec, False, []))
+                    continue
 
                 with _get_page_lock(r_sp):
-                    agreed_i, _, _ = _apply_safe_crop_diff_edits(
+                    agreed_i, has_diffs_i, pending_i = _apply_safe_crop_diff_edits(
                         pl, i_tbl, spec.crop_image_path
                     )
-                if not agreed_i:
+                if has_diffs_i and _try_commit_stitched_edits(
+                    tbl_records,
+                    [(pl, pending_i, spec.crop_image_path)],
+                    "tier2_blind_witness_crop_heal",
+                ):
+                    healed_in_stage_b = True
                     ind_agreed_all = False
                     break
+                if not agreed_i:
+                    ind_agreed_all = False
+                ind_evals.append((pl, spec, agreed_i, pending_i))
 
-            if not ind_agreed_all:
+            if healed_in_stage_b:
                 return
 
-            # Both independent zoomed witnesses confirmed ALL halves -> emit 1 authoritative erratum
+            combined_b = [
+                (pl, pend_i, spec.crop_image_path)
+                for pl, spec, _agi, pend_i in ind_evals
+                if pend_i
+            ]
+            if len(combined_b) >= 2 and _try_commit_stitched_edits(
+                tbl_records, combined_b, "tier2_blind_witness_crop_heal"
+            ):
+                return
+
+            if (
+                not all_rows_covered
+                or not all_ember_agreed
+                or not ind_agreed_all
+                or len(ember_evals) != len(plans)
+                or len(ind_evals) != len(plans)
+            ):
+                return
+
+            live_chk, has_orth_ambig = _current_failed_check(tbl_records, default_sp, chk_sig)
+            if live_chk is None or has_orth_ambig:
+                return
+
+            # Both independent zoomed witnesses confirmed ALL participating cells -> emit 1 authoritative erratum
             primary_pl, primary_spec, _, e_model_name, _, _ = ember_evals[0]
             if chk.col_indices and len(ember_evals) > 1:
                 c0 = chk.col_indices[0]
                 want_recto = 0 <= c0 < len(cols) and cols[c0].get("spread_half") == "recto"
                 for idx_e, (e_pl, e_spec, _, em, _, _) in enumerate(ember_evals):
-                    if bool(half_targets[idx_e][3]) == want_recto:
+                    if bool(plan_is_recto[idx_e]) == want_recto:
                         primary_pl, primary_spec, e_model_name = e_pl, e_spec, em
                         break
 
@@ -2163,13 +2622,13 @@ def _verify_errata_with_zoomed_crops(
                 "col_indices": list(chk.col_indices),
                 "column_header": col_hdr,
                 "rule": chk.rule,
-                "printed_value": chk.printed,
-                "expected_value": chk.computed,
-                "diff": chk.diff,
+                "printed_value": live_chk.printed,
+                "expected_value": live_chk.computed,
+                "diff": live_chk.diff,
                 "classification": "confirmed_source_print_error",
                 "evidence": (
                     f"Zoomed 2x crop corroborated by {e_model_name} and {ind_model_name}: "
-                    f"printed={chk.printed}, {chk.rule} computed={chk.computed}."
+                    f"printed={live_chk.printed}, {chk.rule} computed={live_chk.computed}."
                 ),
                 "crop_image_relpath": primary_spec.crop_image_path or "",
                 "crop_sha256": primary_spec.crop_image_sha256,
@@ -2369,7 +2828,7 @@ def _remap_errata_to_assembled_tables(
         failed_checks_by_tid[tid] = {
             (chk.row_index, str(chk.rule), tuple(int(c) for c in (chk.col_indices or [])))
             for chk in rep_tbl.checks
-            if chk.status == "fail"
+            if chk.status == "fail" and not _check_has_orthogonal_cell_ambiguity(chk, rep_tbl.checks)
         }
         for sp in scans:
             table_meta_by_scan[int(sp)] = (tid, cols)

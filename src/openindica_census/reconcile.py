@@ -29,12 +29,29 @@ AREA_AGA_HEADER_RE = re.compile(
 NON_ADDITIVE_HEADER_RE = re.compile(
     r"%|\b(?:percent(?:ages?|s)?|per\s+cent|rate|rates|ratio|ratios|average|averages|mean|"
     r"density|proportion|proportions|per\s+head|per\s+sq(?:uare)?|"
-    r"per\s+(?:100|1,?000|mille)|"
+    r"number\s+per|"
+    r"per\s+(?:100|1,?000|10,?000|mille)|"
+    r"(?:100|1,?000|10,?000)\s+of\s+(?:general|total|classified|livelihood)|"
     r"on\s+total\s+(?:[a-z]+\s+){0,2}population|"
+    r"total\s*[/,\s]\s*rural\s*[/,\s]\s*urban|"
     r"(?:location|town|village|census|ward|block|enumerator|l\.?c\.?)\s+(?:code|no\.?|number)s?|"
     r"(?:sl|sr|s)\.?\s*no\.?|serial|code)\b",
     re.IGNORECASE,
 )
+
+_INTEGER_COUNT_POS_RE = re.compile(
+    r"\b(?:persons?|males?|females?|houses?|households?|workers?|cultivators?|labourers?|"
+    r"earners?|dependents?|literates?|illiterates?|educated|castes?|tribes?|population|"
+    r"inhabitants|villages?|towns?|enclosures?|families)\b",
+    re.IGNORECASE,
+)
+_FRACTIONAL_OR_SCALED_HEADER_RE = re.compile(
+    r"%|\b(?:area|sq\.?|square|miles?|km²?|kilomet(?:res?|ers?)|acres?|hectares?|gunthas?|"
+    r"per\b|rates?|ratios?|averages?|mean|density|proportions?|000'?s|thousands?|lakhs?|millions?)\b",
+    re.IGNORECASE,
+)
+_LEADING_PAREN_FN_RE = re.compile(r"^\(([a-zA-Z])\)\s+(.+)$")
+_LEADING_DOT_SPECK_RE = re.compile(r"^[.·](?:\s+(\d[\d,]*)|(\d{1,3}(?:,\d{2,3})+))$")
 
 RS_A_P_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})\s+(\d{1,2})$", re.IGNORECASE)
 RS_A_RE = re.compile(r"^(?:Rs\.?\s*)?(-?\d[\d,]*)\s+(\d{1,2})$", re.IGNORECASE)
@@ -239,10 +256,23 @@ def is_non_additive_column(col: dict[str, Any]) -> bool:
     return bool(NON_ADDITIVE_HEADER_RE.search(hdr))
 
 
+def is_integer_count_column(col: dict[str, Any]) -> bool:
+    """Return True if column strictly represents discrete integer counts (persons, houses, workers)."""
+    if is_non_additive_column(col) or is_currency_column(col) or is_area_aga_column(col):
+        return False
+    hdr = " > ".join(str(h) for h in (col.get("header_path") or []))
+    unit = str(col.get("unit") or "")
+    combined = f"{hdr} {unit}".strip()
+    if _FRACTIONAL_OR_SCALED_HEADER_RE.search(combined):
+        return False
+    return bool(_INTEGER_COUNT_POS_RE.search(combined))
+
+
 def parse_census_number(
     raw: str,
     is_currency: bool | None = None,
     is_area_aga: bool = False,
+    is_integer_count: bool = False,
 ) -> ParsedCell:
     """Parse a historical Census cell handling Rs.a.p., A.G.A., straddled tags, nil leaders, and [illegible]."""
     s = str(raw).strip()
@@ -251,7 +281,14 @@ def parse_census_number(
     if "[illegible]" in s.lower():
         return ParsedCell(raw=raw, value=None, is_illegible=True)
 
-    s_no_fn, fn_marker = _strip_footnote(s)
+    lead_fn: str | None = None
+    m_pfn = _LEADING_PAREN_FN_RE.match(s)
+    if m_pfn:
+        lead_fn = f"({m_pfn.group(1)})"
+        s = m_pfn.group(2).strip()
+
+    s_no_fn, tail_fn = _strip_footnote(s)
+    fn_marker = f"{lead_fn or ''}{tail_fn or ''}" or None
 
     if SPANNED_TAG_RE.match(s_no_fn):
         return ParsedCell(
@@ -277,7 +314,10 @@ def parse_census_number(
                 is_straddled=True,
             )
         parsed_inner = parse_census_number(
-            inner, is_currency=is_currency, is_area_aga=is_area_aga
+            inner,
+            is_currency=is_currency,
+            is_area_aga=is_area_aga,
+            is_integer_count=is_integer_count,
         )
         combined_fn = (
             f"{parsed_inner.footnote_marker or ''}{fn_marker or ''}" or None
@@ -303,9 +343,17 @@ def parse_census_number(
         return ParsedCell(raw=raw, value=None, is_not_applicable=True, footnote_marker=fn_marker)
 
     s_clean = s_no_fn.replace("·", ".").replace("−", "-").strip()
+    m_speck = _LEADING_DOT_SPECK_RE.match(s_clean)
+    if m_speck:
+        # Stray JBIG2/dot-leader speck before whitespace or comma-grouped thousands (e.g. `. 2,938`)
+        s_clean = (m_speck.group(1) or m_speck.group(2) or "").strip()
     if re.match(r"^-?\d{1,3}(?:\.\d{3})+,\d{2,3}$", s_clean):
         # Typographical period printed in place of a thousands comma before another comma
         # (e.g. `38.116,082` on 1981 PCA p. 21 West Bengal Non-workers).
+        s_clean = s_clean.replace(".", ",")
+    elif is_integer_count and re.match(r"^-?\d{1,3}(?:,\d{2,3})*\.\d{3}$", s_clean):
+        # Typographical period printed in place of a thousands comma on a strictly discrete integer
+        # count column (e.g. `55.157` houses or `2,907.911` female workers on 1981 PCA).
         s_clean = s_clean.replace(".", ",")
 
     if is_area_aga:
@@ -1006,7 +1054,16 @@ def _is_grand_total_row(row: dict[str, Any]) -> bool:
     )
 
 
-def _tru_sector_token(row: dict[str, Any]) -> str | None:
+def _find_tru_sector_col_idx(columns: list[dict[str, Any]]) -> int | None:
+    """Return index of a categorical `Total / Rural / Urban` sector column if present."""
+    for idx, col in enumerate(columns[:3]):
+        hdr = " ".join(str(h).lower() for h in (col.get("header_path") or []))
+        if "total" in hdr and "rural" in hdr and "urban" in hdr:
+            return idx
+    return None
+
+
+def _tru_sector_token(row: dict[str, Any], tru_col_idx: int | None = None) -> str | None:
     """Return `'total'`, `'rural'`, or `'urban'` for post-independence PCA T/R/U sector rows."""
     lbl = _strip_label_dots(str(row.get("row_label") or "")).lower().strip()
     if lbl in ("total", "t") or lbl.endswith(" total") or re.search(r"[\s.)\]—–\-]t$", lbl):
@@ -1015,6 +1072,16 @@ def _tru_sector_token(row: dict[str, Any]) -> str | None:
         return "rural"
     if lbl in ("urban", "u") or lbl.endswith(" urban") or re.search(r"[\s.)\]—–\-]u$", lbl):
         return "urban"
+    if tru_col_idx is not None:
+        cells = row.get("cells") or []
+        if 0 <= tru_col_idx < len(cells):
+            ctok = _strip_label_dots(str(cells[tru_col_idx] or "")).lower().strip()
+            if ctok in ("total", "t"):
+                return "total"
+            if ctok in ("rural", "r"):
+                return "rural"
+            if ctok in ("urban", "u"):
+                return "urban"
     return None
 
 
@@ -1117,6 +1184,7 @@ def _row_span_value(p_cells: list[ParsedCell], start: int, end: int) -> tuple[fl
 
 def _is_top_down_table(
     rows: list[dict[str, Any]],
+    tru_col_idx: int | None = None,
 ) -> bool:
     """Return True if summary header rows appear BEFORE their `group_path`-matched non-T/R/U children."""
     non_sec = [r for r in rows if r.get("row_type") != "section_header"]
@@ -1137,7 +1205,7 @@ def _is_top_down_table(
                     if sub_lbl in gps:
                         matched_children.append(nxt)
             if matched_children and not any(
-                _tru_sector_token(ch) in ("rural", "urban") for ch in matched_children
+                _tru_sector_token(ch, tru_col_idx) in ("rural", "urban") for ch in matched_children
             ):
                 return True
     return False
@@ -1238,10 +1306,11 @@ def _check_group_sum(
         if (
             tot_cell.value != 0.0
             and len(col_cells) >= 2
-            and all(not pc.raw.strip() for pc in col_cells)
+            and all(pc.is_nil for pc in col_cells)
+            and sum(1 for pc in col_cells if not pc.raw.strip()) >= max(1, (len(col_cells) + 1) // 2)
         ):
             # Parent-only summary attribute (e.g., 1931 Total number printed only on the State/Zone
-            # summary row while all child category cells are structurally blank "").
+            # summary row while child category cells are structurally blank "" or stray leader "..").
             continue
         comp = sum(pc.value for pc in col_cells)  # type: ignore[misc]
         ctol = _col_tol(tol, is_currency_col, [c_idx], [*col_cells, tot_cell])
@@ -1515,8 +1584,10 @@ def _run_vertical_checks(
     if not non_sec_positions:
         return
 
+    tru_col_idx = _find_tru_sector_col_idx(columns)
+
     # Top-down tables (e.g. 1951 Table B-II / Annexure II where summary row precedes group_path children)
-    if _is_top_down_table(rows):
+    if _is_top_down_table(rows, tru_col_idx):
         for idx, pos in enumerate(non_sec_positions):
             r = rows[pos]
             if r.get("row_type") not in ("subtotal", "total", "grand_total"):
@@ -1534,7 +1605,8 @@ def _run_vertical_checks(
                     if sub_lbl in gps:
                         children.append(n_pos)
             if children and not any(
-                _tru_sector_token(rows[c_pos]) in ("rural", "urban") for c_pos in children
+                _tru_sector_token(rows[c_pos], tru_col_idx) in ("rural", "urban")
+                for c_pos in children
             ):
                 _check_group_sum(
                     checks=checks,
@@ -1566,9 +1638,9 @@ def _run_vertical_checks(
         )
         if (
             rt_tru_match
-            and _tru_sector_token(r0) == "total"
-            and _tru_sector_token(r1) == "rural"
-            and _tru_sector_token(r2) == "urban"
+            and _tru_sector_token(r0, tru_col_idx) == "total"
+            and _tru_sector_token(r1, tru_col_idx) == "rural"
+            and _tru_sector_token(r2, tru_col_idx) == "urban"
         ):
             _check_group_sum(
                 checks=checks,
@@ -1921,6 +1993,7 @@ def reconcile_table(
 
     is_area_aga_col = [is_area_aga_column(col) for col in columns]
     is_currency_col = [is_currency_column(col) for col in columns]
+    is_int_count_col = [is_integer_count_column(col) for col in columns]
     is_fractional_col = [is_currency_col[i] or is_area_aga_col[i] for i in range(n_cols)]
     skip_col = [is_non_additive_column(col) for col in columns]
     col_continuity = check_printed_col_continuity(columns)
@@ -1949,7 +2022,10 @@ def reconcile_table(
             continue
         p_cells = [
             parse_census_number(
-                str(c), is_currency=is_currency_col[ci], is_area_aga=is_area_aga_col[ci]
+                str(c),
+                is_currency=is_currency_col[ci],
+                is_area_aga=is_area_aga_col[ci],
+                is_integer_count=(is_int_count_col[ci] and not in_pct_section),
             )
             for ci, c in enumerate(cells)
         ]

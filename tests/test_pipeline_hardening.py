@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from typing import Any
 
 import pyreadstat
 
@@ -929,5 +930,270 @@ def test_pca_non_exhaustive_headers_codex_parity_tru_topdown_and_gutter_alignmen
     stitched_61, _ = stitch_facing_spread(verso_61, recto_61)
     assert stitched_61["rows"][3]["cells"][-1] == ""
     assert stitched_61["rows"][4]["cells"][-1] == "6536875"
+
+
+def test_layer1_tru_cell_col_ab_stagger_dot_speck_and_integer_period_thousands() -> None:
+    """Regression test for Layer 1 multi-era structural parsers:
+    1. `(a) 1,232,561` / `(b) 5,554` parse numeric value + `(a)`/`(b)` footnote_marker.
+    2. Stray leading dot-speck before space/comma-grouped integer (`. 2,938` on 1951 Ajmer) parses as `2938.0`.
+    3. Period-for-comma thousands (`55.157`, `2,907.911`) parses as integer ONLY when `is_integer_count=True`
+       (never on area/rate/% columns where `55.157` stays `55.157`).
+    4. `_tru_sector_token` inspects the `Total Rural Urban` column (`cells[0]`) when `row_label` lacks `T/R/U`.
+    5. `validate_and_coerce_extraction` realigns 4-row staggered `(a)`/`(b)` area blocks so `(a)` stays on
+       its own row and `T, R, U` align across Area, Houses, and Population.
+    """
+    from openindica_census.prompts import validate_and_coerce_extraction
+
+    pc_b = parse_census_number("(b) 5,554")
+    assert pc_b.value == 5554.0 and pc_b.footnote_marker == "(b)"
+
+    pc_speck = parse_census_number(". 2,938")
+    assert pc_speck.value == 2938.0
+
+    # Integer count vs area decimal preservation
+    assert parse_census_number("55.157", is_integer_count=True).value == 55157.0
+    assert parse_census_number("2,907.911", is_integer_count=True).value == 2907911.0
+    assert parse_census_number("55.157", is_integer_count=False).value == 55.157
+
+    # T/R/U token in cells[0] under 'Total Rural Urban' column (e.g. 1961 n0090 / n0094)
+    tru_cell_tbl = {
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "36", "header_path": ["Workers", "In Construction", "Persons"]},
+            {"col_index": 2, "printed_col_num": "4", "header_path": ["Area in Km2"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "total", "group_path": ["INDIA"], "row_label": "INDIA", "cells": ["T", "2,059.479", "55.157"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["INDIA"], "row_label": "", "cells": ["R", "1,095,138", "50.000"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["INDIA"], "row_label": "", "cells": ["U", "964,341", "5.157"]},
+            {"row_index": 3, "row_type": "subtotal", "group_path": ["ANDHRA PRADESH"], "row_label": "ANDHRA PRADESH", "cells": ["T", "220,250", "10.0"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["ANDHRA PRADESH"], "row_label": "", "cells": ["R", "130,129", "8.0"]},
+            {"row_index": 5, "row_type": "data", "group_path": ["ANDHRA PRADESH"], "row_label": "", "cells": ["U", "90,121", "2.0"]},
+        ],
+    }
+    rep_cell_tru = reconcile_table(tru_cell_tbl)
+    assert rep_cell_tru.failed == 0, f"Expected 0 failures with cells[0] T/R/U & integer/area distinction: {rep_cell_tru.checks}"
+    assert rep_cell_tru.passed == 4
+
+    # 4-row staggered (a)/(b) area block realignment (1961 n0098)
+    raw_staggered = {
+        "page_class": "statistical_table_single",
+        "printed_page_number": "14",
+        "table_title": "UNION PRIMARY",
+        "is_facing_spread_half": "none",
+        "prose_text": "",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "3", "header_path": ["Area in Sq. miles"]},
+            {"col_index": 2, "printed_col_num": "4", "header_path": ["No. of houses"]},
+            {"col_index": 3, "printed_col_num": "5", "header_path": ["No. of households"]},
+            {"col_index": 4, "printed_col_num": "6", "header_path": ["Total Population", "Persons"]},
+            {"col_index": 5, "printed_col_num": "7", "header_path": ["Total Population", "Males"]},
+            {"col_index": 6, "printed_col_num": "8", "header_path": ["Total Population", "Females"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "subtotal", "group_path": ["BIHAR"], "row_label": "9 Khasi Hills . . T", "cells": ["T", "(a) 5,546", "", "", "462,152", "240,548", "221,604"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["BIHAR"], "row_label": "9 Khasi Hills . . R", "cells": ["R", "(b) 5,554", "95,923", "100,118", "353,557", "179,384", "174,173"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["BIHAR"], "row_label": "9 Khasi Hills . . U", "cells": ["U", "5,543", "74,514", "77,750", "108,595", "61,164", "47,431"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["BIHAR"], "row_label": "9 Khasi Hills . . U", "cells": ["U", "11", "21,409", "22,368", "", "", ""]},
+        ],
+        "footnotes": [],
+    }
+    coerced_st, pp_log = validate_and_coerce_extraction(raw_staggered)
+    assert any(entry.get("rule") == "realign_staggered_area_ab_block" for entry in pp_log)
+    assert coerced_st["rows"][0]["row_type"] == "data"
+    assert coerced_st["rows"][1]["row_type"] == "subtotal"
+    assert coerced_st["rows"][0]["cells"] == ["", "(a) 5,546", "", "", "", "", ""]
+    assert coerced_st["rows"][1]["cells"] == ["T", "(b) 5,554", "95,923", "100,118", "462,152", "240,548", "221,604"]
+    assert coerced_st["rows"][3]["cells"] == ["U", "11", "21,409", "22,368", "108,595", "61,164", "47,431"]
+    rep_st = reconcile_table(coerced_st)
+    assert rep_st.failed == 0 and rep_st.passed == 10
+
+
+def test_layer3_stitched_recto_and_stage_b_blind_witness_crop_healing(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Regression test for Layer 3 blind high-res crop adjudication on stitched spreads:
+    1. Prompts sent to Stage A (Ember) and Stage B (Flash) are 100% blind (never contain expected values).
+    2. Label-less recto half (`n0002`) heals when Stage A Ember repeats its 1-digit bias (`908,354`)
+       and Stage B blind Flash witness reads the true digit (`908,254`), reducing stitched-table failures
+       and preserving `pre_heal_cells`.
+    3. Candidate witness readings that do NOT strictly reduce stitched math failures (`9,999`) are rejected
+       and never falsely stamped as `confirmed_source_print_error`.
+    4. When BOTH Ember and Stage B Flash independently confirm all participating cells of a real printer
+       slip (`16,726 != 14,805 + 1,127`), `confirmed_source_print_error` is emitted.
+    """
+    from PIL import Image
+
+    from openindica_census.llm_clients import ExtractionResult, GeminiFlashClient, MuseEmberClient
+    from openindica_census.pipeline import SCHEMA_PATH, _verify_errata_with_zoomed_crops
+    from openindica_census.prompts import load_schema
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-gemini-key")
+    monkeypatch.setenv("OPENINDICA_API_KEY", "test-fake-ember-key")
+
+    scans_dir = tmp_path / "scans"
+    pages_dir = tmp_path / "pages"
+    crops_dir = tmp_path / "stage1" / "crops"
+    raw_dir = tmp_path / "stage1" / "raw"
+    for d in (scans_dir, pages_dir, crops_dir, raw_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    for sp in (1, 2):
+        im_sp = Image.new("RGB", (1200, 1600), (250, 250, 250))
+        im_sp.save(scans_dir / f"n{sp:04d}.jpg", quality=90)
+        im_sp.save(scans_dir / f"n{sp:04d}_w3000.jpg", quality=90)
+
+    verso_ext = {
+        "page_class": "statistical_table_spread_verso",
+        "printed_page_number": "16",
+        "table_title": "UNION PRIMARY CENSUS ABSTRACT",
+        "is_facing_spread_half": "verso_left",
+        "prose_text": "",
+        "source_scan_pages": [1],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "6", "header_path": ["Total Population", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["ANDHRA"], "row_label": "10 Anantapur T", "cells": ["1,767,464"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["ANDHRA"], "row_label": "10 Anantapur R", "cells": ["1,459,837"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["ANDHRA"], "row_label": "10 Anantapur U", "cells": ["307,627"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["BIHAR"], "row_label": "1 Patna R", "cells": ["2,500,000"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["BIHAR"], "row_label": "2 Gaya R", "cells": ["3,100,000"]},
+        ],
+        "footnotes": [],
+    }
+    recto_ext = {
+        "page_class": "statistical_table_spread_recto",
+        "printed_page_number": "17",
+        "table_title": "UNION PRIMARY CENSUS ABSTRACT",
+        "is_facing_spread_half": "recto_right",
+        "prose_text": "",
+        "source_scan_pages": [2],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "33", "header_path": ["In Manufacturing", "Persons"]},
+            {"col_index": 1, "printed_col_num": "34", "header_path": ["In Manufacturing", "Males"]},
+            {"col_index": 2, "printed_col_num": "35", "header_path": ["In Manufacturing", "Females"]},
+        ],
+        "rows": [
+            # Row 0: col 0 has 1-digit Ember OCR slip "908,354" (true on scan is "908,254" = 600,000 + 308,254, and 708,254 + 200,000)
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "", "cells": ["908,354", "600,000", "308,254"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["708,254", "470,000", "238,254"]},
+            {"row_index": 2, "row_type": "data", "group_path": [], "row_label": "", "cells": ["200,000", "130,000", "70,000"]},
+            # Row 3: genuine 1961 Patna printer error (16,726 != 14,805 + 1,127) -> both witnesses confirm!
+            {"row_index": 3, "row_type": "data", "group_path": [], "row_label": "", "cells": ["16,726", "14,805", "1,127"]},
+            # Row 4: discrepancy (20,000 != 15,000 + 4,000) where Stage B proposes wrong digit "9,999" -> MUST REJECT!
+            {"row_index": 4, "row_type": "data", "group_path": [], "row_label": "", "cells": ["20,000", "15,000", "4,000"]},
+        ],
+        "footnotes": [],
+    }
+
+    records = [
+        {"ia_id": "pca_1961", "scan_page": 1, "cost_usd": 0.01, "image_provenance": {"crops": []}, "extraction": verso_ext},
+        {"ia_id": "pca_1961", "scan_page": 2, "cost_usd": 0.01, "image_provenance": {"crops": []}, "extraction": recto_ext},
+    ]
+    for rec in records:
+        (pages_dir / f"n{rec['scan_page']:04d}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    seen_prompts: list[str] = []
+
+    def _fake_ember_extract(self: Any, img: Any, **kwargs: Any) -> ExtractionResult:
+        seen_prompts.append(f"{kwargs.get('system_prompt', '')}\n{kwargs.get('user_prompt', '')}")
+        # Stage A Ember repeats its own full-page reading (bias on row 0: still "908,354")
+        payload = json.loads(json.dumps(recto_ext))
+        return ExtractionResult(
+            content=json.dumps(payload),
+            parsed_json=payload,
+            model="muse-ember-1.1",
+            finish_reason="stop",
+            input_tokens=100,
+            output_tokens=50,
+            cached_tokens=0,
+            reasoning_tokens=0,
+            cost_usd=0.001,
+            latency_s=0.1,
+            raw_response={},
+        )
+
+    def _fake_flash_extract(self: Any, img: Any, **kwargs: Any) -> ExtractionResult:
+        seen_prompts.append(f"{kwargs.get('system_prompt', '')}\n{kwargs.get('user_prompt', '')}")
+        payload = json.loads(json.dumps(recto_ext))
+        # Row 0: independent Flash witness reads true digit "908,254"!
+        payload["rows"][0]["cells"][0] = "908,254"
+        # Row 3: independent Flash witness confirms real printer error ("16,726", "14,805", "1,127")
+        # Row 4: independent Flash witness hallucinates "9,999" (15,000 + 9,999 = 24,999 != 20,000 -> must be rejected!)
+        payload["rows"][4]["cells"][2] = "9,999"
+        return ExtractionResult(
+            content=json.dumps(payload),
+            parsed_json=payload,
+            model="gemini-3.8-flash",
+            finish_reason="STOP",
+            input_tokens=100,
+            output_tokens=50,
+            cached_tokens=0,
+            reasoning_tokens=0,
+            cost_usd=0.002,
+            latency_s=0.1,
+            raw_response={},
+        )
+
+    monkeypatch.setattr(MuseEmberClient, "extract_pil_image", _fake_ember_extract)
+    monkeypatch.setattr(GeminiFlashClient, "extract_pil_image", _fake_flash_extract)
+
+    schema = load_schema(SCHEMA_PATH)
+    _verify_errata_with_zoomed_crops(
+        ia_id="pca_1961",
+        ordered_records=records,
+        scans_dir=scans_dir,
+        pages_dir=pages_dir,
+        crops_dir=crops_dir,
+        raw_dir=raw_dir,
+        schema=schema,
+        backup_model="flash",
+        workers=1,
+    )
+
+    # 1. Anti-Goodharting blind prompt check: expected numbers never leaked into any VLM prompt
+    assert seen_prompts, "Expected zoomed crop VLM calls"
+    for pr in seen_prompts:
+        assert "908,254" not in pr and "908254" not in pr
+        assert "15,932" not in pr and "19,000" not in pr
+
+    # 2. Label-less recto row 0 col 0 healed via Stage B blind Flash witness & pre_heal_cells recorded!
+    r0 = records[1]["extraction"]["rows"][0]
+    assert r0["cells"][0] == "908,254"
+    assert r0.get("healed_cols") == [0]
+    assert r0.get("pre_heal_cells") == {"0": "908,354"}
+
+    # 3. Anti-Goodharting rejection: bogus "9,999" on row 4 rejected; "4,000" preserved verbatim!
+    r4 = records[1]["extraction"]["rows"][4]
+    assert r4["cells"][2] == "4,000"
+    assert not r4.get("healed_cols")
+
+    # 4. Row 3 corroborated by both Ember and Flash -> 1 confirmed_source_print_error (and row 4 NOT marked print error)
+    errs = records[1].get("confirmed_errata") or []
+    assert len(errs) == 1
+    assert errs[0]["source_row_index"] == 3
+    assert errs[0]["classification"] == "confirmed_source_print_error"
+
+    # 5. Spine-split "Number per" / "10,000 of General Population" non-additive rate headers & 15+ col crop mapping
+    from openindica_census.pipeline import _map_crop_cols_to_table
+
+    assert is_non_additive_column({"header_path": ["1931", "Number per", "Total classified population"]})
+    assert is_non_additive_column({"header_path": ["Population", "Census", "10,000 of General Population", "Earners"]})
+    assert not is_non_additive_column({"header_path": ["1951 Census", "Total number"]})
+
+    wide_cols = [
+        {"col_index": i, "printed_col_num": str(i + 9), "header_path": [f"G{i // 3}", ("Persons", "Males", "Females")[i % 3]]}
+        for i in range(24)
+    ]
+    sliced_crop_cols = [
+        {"col_index": j, "printed_col_num": "", "header_path": ["Workers", ("Total", "Males", "Females")[(10 + j) % 3]]}
+        for j in range(7)
+    ]
+    assert _map_crop_cols_to_table(wide_cols, sliced_crop_cols, hint_cols=[12, 13, 14]) == [10, 11, 12, 13, 14, 15, 16]
+
+
+
 
 

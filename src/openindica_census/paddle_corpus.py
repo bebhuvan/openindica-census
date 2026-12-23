@@ -33,6 +33,7 @@ from openindica_census.reconcile import (
     CheckResult,
     is_area_aga_column,
     is_currency_column,
+    is_integer_count_column,
     parse_census_number,
     reconcile_table,
 )
@@ -447,8 +448,13 @@ def heal_tables_with_2d_paddle_witness(
                 col_meta = cols[c_idx]
                 c_is_cur = is_currency_column(col_meta)
                 c_is_aga = is_area_aga_column(col_meta)
-                old_pc = parse_census_number(old_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
-                pad_pc = parse_census_number(pad_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
+                c_is_int = is_integer_count_column(col_meta)
+                old_pc = parse_census_number(
+                    old_raw, is_currency=c_is_cur, is_area_aga=c_is_aga, is_integer_count=c_is_int
+                )
+                pad_pc = parse_census_number(
+                    pad_raw, is_currency=c_is_cur, is_area_aga=c_is_aga, is_integer_count=c_is_int
+                )
                 if pad_pc.is_illegible or pad_pc.value is None:
                     continue
                 if old_pc.value is not None and abs(old_pc.value - pad_pc.value) < 1e-6:
@@ -593,7 +599,10 @@ def build_witness_comparison_rows(
                         prim_raw = str(pcells[global_ci]) if global_ci < len(pcells) else ""
                         c_is_cur = is_currency_column(col_meta)
                         c_is_aga = is_area_aga_column(col_meta)
-                        prim_pc = parse_census_number(prim_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
+                        c_is_int = is_integer_count_column(col_meta)
+                        prim_pc = parse_census_number(
+                            prim_raw, is_currency=c_is_cur, is_area_aga=c_is_aga, is_integer_count=c_is_int
+                        )
                         prim_vstatus = tidy_status_lookup.get((tid, r_idx, global_ci), "unchecked")
 
                         if pad_row is None or m_score < 0.55 or local_ci >= len(pad_cells):
@@ -602,7 +611,9 @@ def build_witness_comparison_rows(
                             c_status = "unmatched_in_paddle"
                         else:
                             pad_raw = str(pad_cells[local_ci])
-                            pad_pc = parse_census_number(pad_raw, is_currency=c_is_cur, is_area_aga=c_is_aga)
+                            pad_pc = parse_census_number(
+                                pad_raw, is_currency=c_is_cur, is_area_aga=c_is_aga, is_integer_count=c_is_int
+                            )
                             pad_num = pad_pc.value
                             if prim_raw.strip() == pad_raw.strip():
                                 c_status = "exact_match"

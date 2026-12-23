@@ -50,6 +50,7 @@ from openindica_census.reconcile import (
     expand_ditto_label,
     is_area_aga_column,
     is_currency_column,
+    is_integer_count_column,
     parse_census_number,
 )
 
@@ -463,6 +464,7 @@ def _build_tidy_rows(
                 raw_cell,
                 is_currency=is_currency_column(col),
                 is_area_aga=is_area_aga_column(col),
+                is_integer_count=is_integer_count_column(col),
             )
             is_straddled = _is_straddled_cell(pc, raw_cell)
             is_spanned = _is_spanned_cell(pc, raw_cell)
@@ -1951,7 +1953,7 @@ def _ensure_crop_thumbnail(
                     yt_frac, yb_frac = table_y_bounds
                     yt_px = int(h * yt_frac)
                     yb_px = int(h * yb_frac)
-                    hdr_box_h = max(int(h * 0.12), min(int(h * 0.24), int((yb_px - yt_px) * 0.27)))
+                    hdr_box_h = max(int(h * 0.08), min(int(h * 0.14), int((yb_px - yt_px) * 0.14)))
                     hdr_top = max(0, yt_px - int(h * 0.05))
                     data_top = min(max(hdr_top + 60, yb_px - 40), yt_px + hdr_box_h)
                     center_y = int(data_top + max(40, yb_px - data_top) * ((r_pos + 0.5) / denom))

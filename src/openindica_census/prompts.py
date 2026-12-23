@@ -368,6 +368,96 @@ def _coerce_row_type(
     return coerced
 
 
+def _realign_shifted_area_ab_blocks(
+    rows: list[dict[str, Any]],
+    log: list[dict[str, Any]],
+) -> None:
+    """Realign 4-row `(a)`/`(b)` area blocks where VLM shifted right-hand `T/R/U` population up by 1 row.
+
+    In 1961 Union PCAs, `Area` prints 4 lines (`(a)` Surveyor General, `(b)` State Survey `T`, `R`, `U`)
+    while `Houses` and `Population` print 3 lines (`T`, `R`, `U`). When a VLM places `T` population on
+    the `(a)` row (leaving `Houses` blank on row +0 and `Population` blank on row +3), shift the right-hand
+    `T/R/U` columns down onto rows +1..+3 so `(a)` remains its own row and `T, R, U` align across all columns.
+    """
+    non_sec_indices = [i for i, r in enumerate(rows) if r.get("row_type") != "section_header"]
+    pos = 0
+    while pos + 3 < len(non_sec_indices):
+        i0, i1, i2, i3 = (
+            non_sec_indices[pos],
+            non_sec_indices[pos + 1],
+            non_sec_indices[pos + 2],
+            non_sec_indices[pos + 3],
+        )
+        r0, r1, r2, r3 = rows[i0], rows[i1], rows[i2], rows[i3]
+        c0, c1, c2, c3 = r0["cells"], r1["cells"], r2["cells"], r3["cells"]
+        w = len(c0)
+        if w < 4 or not (len(c1) == len(c2) == len(c3) == w):
+            pos += 1
+            continue
+
+        area_ci = -1
+        for cand_ci in range(min(3, w - 2)):
+            if re.match(r"^\(a\)\s*\d", c0[cand_ci].strip(), re.IGNORECASE) and re.match(
+                r"^\(b\)\s*\d", c1[cand_ci].strip(), re.IGNORECASE
+            ):
+                area_ci = cand_ci
+                break
+        if area_ci < 0:
+            pos += 1
+            continue
+
+        # Locate contiguous blank mid_cols followed by contiguous non-blank tail_cols on r0
+        split_ci = -1
+        for ci in range(area_ci + 1, w):
+            if c0[ci].strip() != "":
+                split_ci = ci
+                break
+        if split_ci <= area_ci + 1:
+            pos += 1
+            continue
+
+        mid_cols = list(range(area_ci + 1, split_ci))
+        tail_cols = list(range(split_ci, w))
+        if not (
+            all(c0[c].strip() == "" for c in mid_cols)
+            and all(c0[c].strip() != "" for c in tail_cols)
+            and all(c1[c].strip() != "" for c in mid_cols + tail_cols)
+            and all(c2[c].strip() != "" for c in mid_cols + tail_cols)
+            and all(c3[c].strip() != "" for c in mid_cols)
+            and all(c3[c].strip() == "" for c in tail_cols)
+        ):
+            pos += 1
+            continue
+
+        for c in tail_cols:
+            c3[c] = c2[c]
+            c2[c] = c1[c]
+            c1[c] = c0[c]
+            c0[c] = ""
+
+        if area_ci == 1 and [c0[0].strip().upper(), c1[0].strip().upper(), c2[0].strip().upper(), c3[0].strip().upper()] == ["T", "R", "U", "U"]:
+            c0[0], c1[0], c2[0], c3[0] = "", "T", "R", "U"
+
+        if r0["row_type"] in ("subtotal", "total", "grand_total") and r1["row_type"] == "data":
+            r1["row_type"] = r0["row_type"]
+            r0["row_type"] = "data"
+
+        if re.search(r"[\s.)\]—–\-]T$", r0["row_label"]) and re.search(r"[\s.)\]—–\-]U$", r3["row_label"]):
+            r0["row_label"] = re.sub(r"T$", "(a)", r0["row_label"])
+            r1["row_label"] = re.sub(r"R$", "T", r1["row_label"])
+            r2["row_label"] = re.sub(r"U$", "R", r2["row_label"])
+
+        log.append(
+            {
+                "rule": "realign_staggered_area_ab_block",
+                "row_indices": [r0["row_index"], r1["row_index"], r2["row_index"], r3["row_index"]],
+                "area_col": area_ci,
+                "shifted_tail_cols": tail_cols,
+            }
+        )
+        pos += 4
+
+
 def validate_and_coerce_extraction(
     raw: dict[str, Any] | None,
     schema: dict[str, Any] | None = None,
@@ -602,6 +692,7 @@ def validate_and_coerce_extraction(
                 }
             )
 
+    _realign_shifted_area_ab_blocks(coerced_rows, log)
     footnotes = _coerce_str_list(raw.get("footnotes"), "footnotes", log)
 
     spread_half = _coerce_spread_half(

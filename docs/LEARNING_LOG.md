@@ -96,3 +96,22 @@
   - Full-page Tier-2 escalation triggers **only** on `pass_rate < 0.85` or `width_mismatches > 3` (dropping `illegible_cells >= 5`), cutting full-page escalations on the 51-page Gate in half (`12/51 -> 6/51`).
   - `GeminiHydrogenClient` now defaults to `thinking_level="low"` and reports true live `:generateContent` pricing (`$1.50/$7.50` per 1M tokens).
 
+---
+
+## 6. Multi-Era Structural Parsers (Layer 1, `$0`) & Blind Stitched-Table Crop Adjudicator (Layer 3)
+
+- **Layer 1 (`$0` Multi-Era Structural Fixes across 1872 / 1951 / 1961 / 1981):**
+  - **Parenthesized inline cell footnotes & stray 1-bit JBIG2 dot-specks (`reconcile.py`):** Leading `(a) 1,232,561` / `(b) 5,554` markers (1961 Surveyor General vs State Survey area lines) now extract `footnote_marker="(a)"/"(b)"` while parsing the numeric value; leading dot-specks before space/comma-grouped integers (`. 2,938`) parse cleanly without disturbing decimals (`.5` stays `0.5`).
+  - **Column-type-gated period-for-comma thousands (`reconcile.py`, `export.py`, `paddle_corpus.py`):** Printing/OCR period-for-comma thousands typos (`55.157`, `2,907.911` on 1961/1981 discrete person/house columns) convert to integers **only** when `is_integer_count_column(col)` is positive and not fractional/area/rate/`000's`, preserving decimal areas (`3,208,825.0`, `52,564.2`).
+  - **`cells[0]` `T/R/U` sector column & 4-row staggered `(a)/(b)` area realignment (`reconcile.py`, `prompts.py`):** `_tru_sector_token` now inspects the `Total Rural Urban` sector column (`cells[tru_col_idx]`) when `row_label` omits `T/R/U`, and `validate_and_coerce_extraction` realigns 4-row staggered `(a)`/`(b)` area blocks (`1961` `n0098`, shifting `row_type` from the auxiliary `(a)` line onto the `T` row).
+  - **Spine-split rate headers & tall-broadsheet crop centering (`reconcile.py`, `export.py`):** Added `number per` and `10,000 of (general|total|classified|livelihood)` to `NON_ADDITIVE_HEADER_RE` so spine-split 1951 `per 10,000` rate columns are not summed vertically, and reduced `_ensure_crop_thumbnail` `hdr_box_h` to `0.14` so 57-row 1961 broadsheet crops center accurately.
+- **Layer 3 (100% Blind Stitched-Table + Cross-Family Crop Adjudicator, `pipeline.py`):**
+  - **Root Causes Fixed:** (1) `_verify_errata_with_zoomed_crops` previously validated candidate heals on the isolated single-page `page_ext` (`reconcile_table(page_ext)`), rejecting `100%` of vertical heals on label-less recto spread halves (`0 >= 0`); (2) Stage B (`gemini-3.8-flash` / `hydrogen` / `qwen`) discarded its own blind `pending_i` diff edits (`agreed_i, _, _ = ...`) when Ember repeated a 1-digit bias on Stage A; (3) `_map_crop_cols_to_table` used `min(hint_cols) - 1` instead of `crop_row_band`'s `min(col_indices) - 2` on 15+ column tables.
+  - **Anti-Goodharting Invariants:** Zero expected/computed numbers are ever sent in VLM prompts (`census_crop_verify_v1`). Candidate edits from Stage A or Stage B commit **iff** they strictly reduce `reconcile_table` failures on the assembled stitched table without regressing single-page checks or row widths, preserving pre-heal diplomatic strings in `pre_heal_cells`. `confirmed_source_print_error` requires 100% participating-row coverage, dual-family agreement, and **zero** 2D equal-magnitude orthogonal single-cell failure ambiguity (`_check_has_orthogonal_cell_ambiguity`, preventing broken 1-bit JBIG2 glyphs like `1961` `5 Krishna` `25,628 -> 25,528` from being mislabeled as printer errors).
+- **Verified Post-Layer-1+3 Multi-Era Results (`+$0.2714` total Layer-3 spend across 61 pages):**
+  - **1981 All-India PCA (`18` pp., 360-PPI RGB):** **`1,420 / 1,421` (`99.93%`)** (`8/9` spreads `100%` pass; sole discrepancy is `INDIA * ‡ ††` `-90,839.0 km²` J&K footnote exclusion), `$0.0406` (`$2.25/1k`).
+  - **1961 All-India Union PCA (`19` pp., 300-PPI broadsheet):** **`4,979 / 4,992` (`99.74%`)** (up from `98.39%` / `73` fails → `13` fails; `15` cells healed, Paddle agreement `98.17% -> 98.67%`).
+  - **1951 All-India Vol. I Part I-B (`24` pp., 300-PPI 1-bit JBIG2):** **`243 / 250` (`97.20%`)** (up from `91.82%` / `32` fails → `7` fails: `2` corroborated print errors + `5` queued discrepancies; `27` cells healed, Paddle agreement `96.97% -> 97.46%`), `$0.4235` (`$17.65/1k`).
+  - **1872 Bombay Part III (`766` pp., `$0` Stage-2 refresh):** **`87,689 / 101,402` (`86.48%`)** (`-613` false failures vs `8e77991` baseline, `11,734/11,734` `MANIFEST.sha256` OK).
+
+
