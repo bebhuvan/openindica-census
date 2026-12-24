@@ -10,9 +10,17 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 dist/
 build/
 *.egg-info/
+
+# Local secrets & credentials
+*.pem
+*.key
+*credentials*.json
 
 # Bulk data, raw scans, intermediate runs (never commit raw scans to code repo)
 data/
@@ -25,10 +33,13 @@ data/
 *.jpeg
 *.webp
 *.zip
+*.tar.gz
 *.parquet
 *.duckdb
 *.sqlite
 *.db
+*.dta
+*.xlsx
 !docs/**/*.png
 
 # OS & editor

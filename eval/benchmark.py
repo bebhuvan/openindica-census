@@ -40,16 +40,16 @@ ROOT = Path(__file__).resolve().parent.parent
 GOLDEN_PATH = ROOT / "eval" / "golden_set.json"
 BM_DIR = ROOT / "data" / "golden_benchmark"
 PROBE_IMG = ROOT / "data" / "canary_experiments" / "crop_kamal_khan.png"
-SIBLING_ENV = Path("/home/bebhuvan/Documents/Akshara wokspace/Akshara Global/.env")
 
 app = typer.Typer(help="Unified golden benchmark and provider-knob verifier.")
 
 
 def _load_env_with_fallback() -> None:
-    """Load repo `.env` first, then fill missing keys in-memory from sibling workspace `.env`."""
+    """Load repo `.env` first, then optional `OICENSUS_FALLBACK_ENV` if configured."""
     load_dotenv(ROOT / ".env", override=False)
-    if SIBLING_ENV.is_file():
-        for k, v in dotenv_values(SIBLING_ENV).items():
+    fb_env = os.environ.get("OICENSUS_FALLBACK_ENV", "").strip()
+    if fb_env and Path(fb_env).is_file():
+        for k, v in dotenv_values(Path(fb_env)).items():
             if k and v and not os.environ.get(k):
                 os.environ[k] = v
 

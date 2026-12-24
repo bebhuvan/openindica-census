@@ -646,12 +646,137 @@ def _render_html_table(table: dict[str, Any]) -> str:
     )
 
 
+def _render_reader_review_triage(review_items: list[dict[str, Any]] | None) -> str:
+    """Render a concise collapsible Human Review Checklist card & table for ``volume_reader.html``."""
+    if review_items is None:
+        return ""
+    esc = html_lib.escape
+    p1_cnt = sum(1 for r in review_items if r.get("priority_tier") == "P1_ILLEGIBLE")
+    p2_cnt = sum(1 for r in review_items if r.get("priority_tier") == "P2_WITNESS_SPLIT_MATH_FAIL")
+    p3_cnt = sum(1 for r in review_items if r.get("priority_tier") == "P3_PRINTED_ERRATUM_CANDIDATE")
+    total_cnt = len(review_items)
+
+    cap = 250
+    shown = review_items[:cap]
+    open_attr = " open" if 0 < total_cnt <= 50 else ""
+
+    rows_html: list[str] = []
+    for item in shown:
+        tier = str(item.get("priority_tier") or "")
+        short_badge = "P1" if tier.startswith("P1") else ("P2" if tier.startswith("P2") else "P3")
+        badge_cls = (
+            "rt-p1" if short_badge == "P1" else ("rt-p2" if short_badge == "P2" else "rt-p3")
+        )
+        sp_val = item.get("scan_page")
+        sp_txt = f"n{int(sp_val):04d}" if str(sp_val).isdigit() else str(sp_val or "-")
+        pp_txt = str(item.get("printed_page") or "").strip()
+        pp_sub = f" (p. {esc(pp_txt)})" if pp_txt else ""
+        surl = str(item.get("source_page_url") or "")
+        part_sps = str(item.get("participating_scan_pages") or "")
+        part_note = (
+            f'<br/><span class="muted">Spans scans: {esc(part_sps.replace(";", ", "))}</span>'
+            if ";" in part_sps
+            else ""
+        )
+
+        tid = str(item.get("table_id") or "")
+        gp = str(item.get("group_path") or "").strip()
+        rlbl = str(item.get("row_label") or "").strip()
+        geo_disp = f"{gp} → {rlbl}" if (gp and rlbl and gp != rlbl) else (gp or rlbl or "-")
+        r_idx = item.get("row_index")
+        col_hdr = str(item.get("col_header") or "")
+
+        rule_str = str(item.get("rule") or "")
+        delta_str = str(item.get("delta_display") or item.get("delta") or "")
+        pad_split = str(item.get("paddle_disagreements") or "")
+        if short_badge == "P1":
+            diag_html = f"<code>{esc(str(item.get('printed') or '[illegible]'))}</code>"
+        else:
+            diag_html = (
+                f"<code>{esc(rule_str)}</code>"
+                + (f"<br/><strong>Δ = {esc(delta_str)}</strong>" if delta_str else "")
+            )
+        if pad_split:
+            diag_html += f"<br/><span class='rt-split'>{esc(pad_split)}</span>"
+
+        crop_rel = str(item.get("crop_relpath") or "")
+        crop_links: list[str] = []
+        if crop_rel:
+            crop_links.append(
+                f'<a href="{esc(crop_rel)}" target="_blank" rel="noopener">Zoom crop ↗</a>'
+            )
+        for ex_c in item.get("extra_crop_relpaths") or []:
+            if ex_c and ex_c != crop_rel:
+                crop_links.append(
+                    f'<a href="{esc(str(ex_c))}" target="_blank" rel="noopener">Spread crop ↗</a>'
+                )
+        if surl:
+            crop_links.append(
+                f'<a href="{esc(surl)}" target="_blank" rel="noopener">Scan ↗</a>'
+            )
+
+        links_cell = " · ".join(crop_links) if crop_links else '<span class="muted">-</span>'
+        rows_html.append(
+            "<tr>"
+            f"<td><span class='rt-badge {badge_cls}'>{short_badge}</span></td>"
+            f"<td><code>{esc(sp_txt)}</code>{pp_sub}{part_note}</td>"
+            f"<td><a href='#{esc(tid)}'><code>{esc(tid)}</code></a><br/>"
+            f"<strong>{esc(geo_disp)}</strong> <span class='muted'>(row {esc(str(r_idx))}"
+            f"{' · ' + esc(col_hdr) if col_hdr else ''})</span></td>"
+            f"<td>{diag_html}</td>"
+            f"<td>{esc(str(item.get('what_to_verify') or item.get('verification_instruction') or ''))}</td>"
+            f"<td>{links_cell}</td>"
+            "</tr>"
+        )
+
+    trunc_note = (
+        f'<p class="muted">Showing top {len(shown):,} of {total_cnt:,} prioritized items. '
+        'Open <a href="HUMAN_REVIEW_GUIDE.md"><code>HUMAN_REVIEW_GUIDE.md</code></a>, '
+        '<a href="verification_queue.csv"><code>verification_queue.csv</code></a>, or '
+        '<code>volume_tables.xlsx</code> (<code>Reviewer_Checklist</code> tab) for the full uncapped queue.</p>'
+        if total_cnt > cap
+        else ""
+    )
+    body_html = (
+        '<p class="muted">Zero unresolved discrepancies or illegible cells — 100% automated verification closure.</p>'
+        if total_cnt == 0
+        else (
+            f"{trunc_note}"
+            '<div class="table-scroll"><table class="rt-table">'
+            "<thead><tr><th>Tier</th><th>Scan Page</th><th>Table &amp; Geographic Unit</th>"
+            "<th>Check / Witness Split</th><th>What to Verify</th><th>Links</th></tr></thead>"
+            f"<tbody>{''.join(rows_html)}</tbody></table></div>"
+        )
+    )
+
+    return (
+        '<section class="review-triage" id="human-review-checklist">'
+        f"<details{open_attr}>"
+        "<summary>"
+        f"Human Review Checklist ({total_cnt:,} actionable items: "
+        f"<span class='rt-badge rt-p1'>P1 Illegible: {p1_cnt:,}</span> "
+        f"<span class='rt-badge rt-p2'>P2 Witness Split: {p2_cnt:,}</span> "
+        f"<span class='rt-badge rt-p3'>P3 Print Erratum / Footnote: {p3_cnt:,}</span>)"
+        "</summary>"
+        '<div class="rt-links">'
+        'Guides &amp; Sign-Off Sheets: <a href="HUMAN_REVIEW_GUIDE.md"><strong>HUMAN_REVIEW_GUIDE.md</strong></a> · '
+        '<a href="verification_queue.csv"><code>verification_queue.csv</code></a> · '
+        '<a href="volume_tables.xlsx"><code>volume_tables.xlsx</code> (<code>Reviewer_Checklist</code>)</a> · '
+        '<a href="verification_report.html">Visual QA Report</a>'
+        "</div>"
+        f"{body_html}"
+        "</details>"
+        "</section>"
+    )
+
+
 def build_volume_reader_html(
     ordered_records: list[dict[str, Any]],
     assembled_tables: list[dict[str, Any]],
     tables_manifest: list[dict[str, Any]],
     ia_id: str,
     volume_meta: dict[str, Any] | None = None,
+    review_items: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build a self-contained semantic HTML reading edition (prose + scrollable multi-level tables)."""
     meta = normalize_volume_meta(volume_meta, ia_id=ia_id)
@@ -793,6 +918,15 @@ def build_volume_reader_html(
   nav.toc summary {{ cursor:pointer; font-weight:600; color:var(--accent); }}
   nav.toc ol {{ margin:.6rem 0 0; padding-left:1.3rem; }}
   nav.toc li {{ margin:.2rem 0; }}
+  section.review-triage {{ background:var(--card); border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:8px; padding:1rem 1.4rem; margin-bottom:1.25rem; font-family: system-ui, sans-serif; font-size:.86rem; }}
+  section.review-triage summary {{ cursor:pointer; font-weight:600; color:var(--accent); display:flex; flex-wrap:wrap; align-items:center; gap:.45rem; }}
+  .rt-links {{ margin:.6rem 0 .7rem; color:var(--muted); font-size:.83rem; }}
+  .rt-badge {{ display:inline-block; padding:.12rem .45rem; border-radius:4px; font-size:.75rem; font-weight:700; }}
+  .rt-p1 {{ background:#ede9fe; color:#5b21b6; }}
+  .rt-p2 {{ background:#fee2e2; color:#991b1b; }}
+  .rt-p3 {{ background:#fef3c7; color:#92400e; }}
+  .rt-split {{ color:#991b1b; font-size:.79rem; }}
+  table.rt-table thead th {{ text-align:left; }}
   .prose {{ max-width:78ch; font-size:1.02rem; }}
   .table-scroll {{ overflow-x:auto; border:1px solid var(--line); border-radius:6px; background:var(--card); margin:.5rem 0 1rem; }}
   table {{ border-collapse:collapse; font-family: system-ui, -apple-system, sans-serif; font-size:.82rem; width:100%; }}
@@ -820,9 +954,12 @@ def build_volume_reader_html(
       Holding Institution: {esc(str(src.get('holding_institution') or ''))} ·
       Published: {esc(str(bib.get('publication_year') or 'Unspecified'))} ·
       Rights: {esc(str(rights.get('status') or ''))} ({esc(str(rights.get('data_license') or 'CC0-1.0'))}) ·
+      <a href="HUMAN_REVIEW_GUIDE.md">Human Review Guide</a> ·
+      <a href="verification_queue.csv">Verification Queue CSV</a> ·
       <a href="verification_report.html">QA &amp; Errata Audit Report</a>
     </div>
   </header>
+  {_render_reader_review_triage(review_items)}
   <nav class="toc">
     <details open>
       <summary>Statistical Tables Index ({len(tables_manifest)} tables)</summary>
@@ -845,6 +982,7 @@ def write_volume_reader_html(
     tables_manifest: list[dict[str, Any]],
     ia_id: str,
     volume_meta: dict[str, Any] | None = None,
+    review_items: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Build and write self-contained ``volume_reader.html`` reading edition."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -854,6 +992,7 @@ def write_volume_reader_html(
         tables_manifest=tables_manifest,
         ia_id=ia_id,
         volume_meta=volume_meta,
+        review_items=review_items,
     )
     path = out_dir / "volume_reader.html"
     path.write_text(doc, encoding="utf-8")

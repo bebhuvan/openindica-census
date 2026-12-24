@@ -1082,7 +1082,7 @@ def _auto_fit_worksheet_columns(ws: Any, min_w: int = 10, max_w: int = 44) -> No
     for col_cells in ws.columns:
         col_idx = col_cells[0].column
         max_len = 0
-        for cell in col_cells:
+        for cell in col_cells[:500]:
             val = cell.value
             if val is not None:
                 s = str(val)
@@ -1090,6 +1090,31 @@ def _auto_fit_worksheet_columns(ws: Any, min_w: int = 10, max_w: int = 44) -> No
                     continue
                 max_len = max(max_len, min(len(s), max_w))
         ws.column_dimensions[get_column_letter(col_idx)].width = max(min_w, min(max_w, max_len + 3))
+
+
+REVIEWER_CHECKLIST_EXCEL_HEADERS: list[str] = [
+    "priority_tier",
+    "scan_page",
+    "printed_page",
+    "table_id",
+    "group_path",
+    "row_index",
+    "row_label",
+    "col_indices",
+    "col_header",
+    "rule",
+    "extracted_lhs",
+    "computed_rhs",
+    "delta",
+    "participating_scan_pages",
+    "paddle_disagreements",
+    "what_to_verify",
+    "crop_relpath",
+    "source_page_url",
+    "reviewer_decision",
+    "reviewer_corrected_value",
+    "reviewer_notes",
+]
 
 
 def _write_volume_excel(
@@ -1101,8 +1126,9 @@ def _write_volume_excel(
     geo_rows: list[dict[str, Any]],
     table_export_items: list[dict[str, Any]],
     max_table_sheets: int = 500,
+    review_items: list[dict[str, Any]] | None = None,
 ) -> Path:
-    """Create styled multi-sheet Excel workbook with Overview_QA, Errata_Ledger, Geography_Crosswalk, and tables."""
+    """Create styled multi-sheet Excel workbook with Overview_QA, Reviewer_Checklist, Errata_Ledger, Geography_Crosswalk, and tables."""
     wb = openpyxl.Workbook()
     thin_side = Side(style="thin", color="D0D7DE")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
@@ -1213,6 +1239,56 @@ def _write_volume_excel(
 
     ws_ov.freeze_panes = f"A{ov_hdr_row + 1}"
     _auto_fit_worksheet_columns(ws_ov)
+
+    # 1b. Reviewer_Checklist (immediately after Overview_QA when review_items provided)
+    if review_items is not None:
+        signoff_hdr_fill = PatternFill("solid", fgColor="14532D")
+        tier_fills = {
+            "P1_ILLEGIBLE": status_fills["illegible"],
+            "P2_WITNESS_SPLIT_MATH_FAIL": status_fills["flagged_discrepancy"],
+            "P3_PRINTED_ERRATUM_CANDIDATE": status_fills["confirmed_source_print_error"],
+        }
+        ws_rev = wb.create_sheet(_unique_excel_sheet_name("Reviewer_Checklist", used_names))
+        ws_rev.append(REVIEWER_CHECKLIST_EXCEL_HEADERS)
+        for ci, hname in enumerate(REVIEWER_CHECKLIST_EXCEL_HEADERS, start=1):
+            c = ws_rev.cell(row=1, column=ci)
+            c.fill = signoff_hdr_fill if hname.startswith("reviewer_") else hdr_fill
+            c.font = hdr_font
+            c.border = cell_border
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        for r_item in review_items:
+            ws_rev.append(
+                [
+                    r_item.get("priority_tier", ""),
+                    r_item.get("scan_page", ""),
+                    r_item.get("printed_page", ""),
+                    r_item.get("table_id", ""),
+                    r_item.get("group_path", ""),
+                    r_item.get("row_index", ""),
+                    r_item.get("row_label", ""),
+                    r_item.get("col_indices", ""),
+                    r_item.get("col_header", ""),
+                    r_item.get("rule", ""),
+                    r_item.get("printed", ""),
+                    r_item.get("computed", ""),
+                    r_item.get("delta", ""),
+                    r_item.get("participating_scan_pages", ""),
+                    r_item.get("paddle_disagreements", ""),
+                    r_item.get("what_to_verify", ""),
+                    r_item.get("crop_relpath", ""),
+                    r_item.get("source_page_url", ""),
+                    r_item.get("reviewer_decision", ""),
+                    r_item.get("reviewer_corrected_value", ""),
+                    r_item.get("reviewer_notes", ""),
+                ]
+            )
+            t_fill = tier_fills.get(str(r_item.get("priority_tier") or ""))
+            if t_fill is not None:
+                ws_rev.cell(row=ws_rev.max_row, column=1).fill = t_fill
+        ws_rev.freeze_panes = "A2"
+        if ws_rev.max_row >= 1:
+            ws_rev.auto_filter.ref = ws_rev.dimensions
+        _auto_fit_worksheet_columns(ws_rev, min_w=12, max_w=52)
 
     # 2. Errata_Ledger
     ws_err = wb.create_sheet(_unique_excel_sheet_name("Errata_Ledger", used_names))
@@ -2307,74 +2383,735 @@ def _build_verification_instruction(item: dict[str, Any], *, is_illegible: bool 
     return f"Arithmetic discrepancy on {rule}{diff_txt}; compare extracted cells against original scan."
 
 
-def _write_verification_queue_csv(
+VERIFICATION_QUEUE_FIELDNAMES: list[str] = [
+    # Legacy 13 columns (preserved verbatim for 100% backward compatibility)
+    "item_type",
+    "table_id",
+    "scan_page",
+    "row_index",
+    "col_indices",
+    "row_label",
+    "rule",
+    "printed",
+    "computed",
+    "diff",
+    "verification_instruction",
+    "crop_relpath",
+    "source_page_url",
+    # Enriched reviewer-workflow columns
+    "priority_tier",
+    "printed_page",
+    "group_path",
+    "col_header",
+    "delta",
+    "participating_scan_pages",
+    "paddle_disagreements",
+    "what_to_verify",
+    "reviewer_decision",
+    "reviewer_corrected_value",
+    "reviewer_notes",
+]
+
+_PRIORITY_RANK: dict[str, int] = {
+    "P1_ILLEGIBLE": 1,
+    "P2_WITNESS_SPLIT_MATH_FAIL": 2,
+    "P3_PRINTED_ERRATUM_CANDIDATE": 3,
+}
+
+
+def _fmt_review_num(val: Any) -> str:
+    if val is None or val == "":
+        return ""
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if abs(f - round(f)) < 1e-6:
+        return f"{round(f):,}"
+    return f"{f:,.4f}".rstrip("0").rstrip(".")
+
+
+def _fmt_signed_delta(val: float | None) -> str:
+    if val is None:
+        return ""
+    if abs(val - round(val)) < 1e-6:
+        iv = round(val)
+        return f"+{iv:,}" if iv > 0 else f"{iv:,}"
+    s = f"{val:,.4f}".rstrip("0").rstrip(".")
+    return f"+{s}" if val > 0 else s
+
+
+def _memoized_cell_provenance(
+    prov_memo: dict[tuple[int, int, bool], tuple[int | None, int | None]],
+    rows_by_idx: dict[int, dict[str, Any]],
+    tbl_cols: list[dict[str, Any]],
+    scan_pages: list[int],
+    ri_k: int,
+    ci_k: int,
+    fb_row: bool,
+) -> tuple[int | None, int | None]:
+    mkey = (ri_k, ci_k, fb_row)
+    if mkey not in prov_memo:
+        ro_k = rows_by_idx.get(ri_k)
+        if ro_k is None or not (0 <= ci_k < len(tbl_cols)):
+            prov_memo[mkey] = (None, None)
+        else:
+            co_k = tbl_cols[ci_k]
+            co_idx = co_k if co_k.get("col_index") == ci_k else {**co_k, "col_index": ci_k}
+            prov_memo[mkey] = resolve_cell_provenance(
+                ro_k,
+                co_idx,
+                scan_pages,
+                fallback_to_row_scan=fb_row,
+            )
+    return prov_memo[mkey]
+
+
+def _col_short_label(col: dict[str, Any] | None, c_idx: int) -> str:
+    if not col:
+        return f"Col {c_idx}"
+    hdr = " > ".join(str(x).strip() for x in (col.get("header_path") or []) if str(x).strip())
+    pnum = str(col.get("printed_col_num") or "").strip()
+    base = f"Col {c_idx} '{hdr}'" if hdr else f"Col {c_idx}"
+    return f"{base} (#{pnum})" if pnum else base
+
+
+def _build_human_formula_and_target_header(
+    rule: str,
+    row_index: int | None,
+    row_label: str,
+    col_indices: list[int],
+    participating_rows: list[int],
+    tbl_cols: list[dict[str, Any]],
+    rows_by_idx: dict[int, dict[str, Any]],
+) -> tuple[str, str]:
+    """Return `(human_readable_formula, target_col_header)` accurately across horizontal & vertical rules."""
+
+    def _c(ci: int) -> dict[str, Any] | None:
+        return tbl_cols[ci] if 0 <= ci < len(tbl_cols) else None
+
+    def _chdr(ci: int) -> str:
+        col = _c(ci)
+        if not col:
+            return f"Col {ci}"
+        hp = " > ".join(str(x).strip() for x in (col.get("header_path") or []) if str(x).strip())
+        pnum = str(col.get("printed_col_num") or "").strip()
+        return f"{hp} (#{pnum})" if (hp and pnum) else (hp or f"Col {ci}")
+
+    def _rlbl(ri: int) -> str:
+        ro = rows_by_idx.get(ri) or {}
+        lbl = str(ro.get("row_label") or "").strip()
+        return f"r{ri} '{lbl}'" if lbl else f"r{ri}"
+
+    if rule == "horizontal_m_plus_f" and len(col_indices) >= 3:
+        m_i, f_i, t_i = col_indices[0], col_indices[1], col_indices[2]
+        formula = f"{_col_short_label(_c(t_i), t_i)} == {_col_short_label(_c(m_i), m_i)} + {_col_short_label(_c(f_i), f_i)}"
+        return formula, _chdr(t_i)
+
+    if rule in ("horizontal_split_total", "horizontal_cross_religion_sum") and len(col_indices) >= 2:
+        tot_i = col_indices[0]
+        parts = col_indices[1:]
+        if len(parts) <= 4:
+            rhs = " + ".join(_col_short_label(_c(p), p) for p in parts)
+        else:
+            rhs = (
+                f"{_col_short_label(_c(parts[0]), parts[0])} + ... + "
+                f"{_col_short_label(_c(parts[-1]), parts[-1])} ({len(parts)} addend cols)"
+            )
+        return f"{_col_short_label(_c(tot_i), tot_i)} == {rhs}", _chdr(tot_i)
+
+    if rule == "horizontal_pct_100" and col_indices:
+        if len(col_indices) <= 4:
+            lhs_sum = " + ".join(_col_short_label(_c(c), c) for c in col_indices)
+        else:
+            lhs_sum = (
+                f"sum({_col_short_label(_c(col_indices[0]), col_indices[0])} .. "
+                f"{_col_short_label(_c(col_indices[-1]), col_indices[-1])}, {len(col_indices)} cols)"
+            )
+        return f"100.00% == {lhs_sum}", _chdr(col_indices[0])
+
+    target_hdr = (
+        " + ".join(_chdr(c) for c in col_indices[:2])
+        if col_indices
+        else ""
+    )
+    col_desc = (
+        _col_short_label(_c(col_indices[0]), col_indices[0])
+        if len(col_indices) == 1
+        else ", ".join(_col_short_label(_c(c), c) for c in col_indices[:3])
+    )
+    addends = [ri for ri in participating_rows if ri != row_index]
+    sum_desc = _rlbl(row_index) if row_index is not None else (row_label or "Summary row")
+    if addends:
+        if len(addends) <= 3:
+            rhs_rows = " + ".join(_rlbl(ri) for ri in addends)
+        else:
+            rhs_rows = f"sum({_rlbl(addends[0])} .. {_rlbl(addends[-1])}, {len(addends)} rows)"
+        return f"{sum_desc} == {rhs_rows} [{col_desc}]", target_hdr
+
+    return f"{rule} on {sum_desc} [{col_desc}]", target_hdr
+
+
+def _enrich_and_classify_review_items(
     out_dir: Path,
+    scans_dir: Path | None,
     unresolved_failures: list[dict[str, Any]],
     illegible_items: list[dict[str, Any]],
-) -> Path:
-    """Write complete, uncapped `verification_queue.csv` with actionable reviewer instructions."""
-    q_path = out_dir / "verification_queue.csv"
-    fieldnames = [
-        "item_type",
-        "table_id",
-        "scan_page",
-        "row_index",
-        "col_indices",
-        "row_label",
-        "rule",
-        "printed",
-        "computed",
-        "diff",
-        "verification_instruction",
-        "crop_relpath",
-        "source_page_url",
-    ]
-    rows_out: list[dict[str, Any]] = []
-    for f_item in unresolved_failures:
-        instr = str(f_item.get("verification_instruction") or _build_verification_instruction(f_item))
-        f_item["verification_instruction"] = instr
-        rows_out.append(
-            {
-                "item_type": "math_discrepancy",
-                "table_id": f_item.get("table_id", ""),
-                "scan_page": f_item.get("scan_page", ""),
-                "row_index": f_item.get("row_index", ""),
-                "col_indices": json.dumps(f_item.get("col_indices") or []),
-                "row_label": f_item.get("row_label", ""),
-                "rule": f_item.get("rule", ""),
-                "printed": f_item.get("printed", ""),
-                "computed": f_item.get("computed", ""),
-                "diff": f_item.get("diff", ""),
-                "verification_instruction": instr,
-                "crop_relpath": f_item.get("crop_relpath", ""),
-                "source_page_url": f_item.get("source_page_url", ""),
-            }
-        )
+    paddle_bundle: dict[str, Any] | None,
+    page_row_count_by_scan: dict[int, int],
+    paddle_y_bounds: dict[int, tuple[float, float]],
+    crop_cache: dict[tuple[int, str], tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Classify all unresolved failures & `[illegible]` cells into P1 / P2 / P3 tiers with witness splits & multi-spread provenance."""
+    witness_disagreements: dict[tuple[str, int, int], dict[str, Any]] = (
+        (paddle_bundle or {}).get("witness_disagreements") or {}
+    )
+    witness_agreed: set[tuple[str, int, int]] = (
+        (paddle_bundle or {}).get("witness_agreed_coords") or set()
+    )
+
+    items: list[dict[str, Any]] = []
+
+    # 1. Tier 1: P1_ILLEGIBLE
     for il in illegible_items:
-        instr = _build_verification_instruction(il, is_illegible=True)
-        il["verification_instruction"] = instr
-        rows_out.append(
+        tid = str(il.get("table_id") or "")
+        sp = int(il.get("scan_page", 0) or 0)
+        r_idx = int(il.get("row_index", 0) or 0)
+        c_idx = int(il.get("col_index", 0) or 0)
+        col_hdr = str(il.get("col_header") or f"Col {c_idx}")
+        raw_val = str(il.get("raw") or "[illegible]")
+        w_dis = witness_disagreements.get((tid, r_idx, c_idx))
+        paddle_note = ""
+        if w_dis and str(w_dis.get("paddle_raw") or "").strip():
+            pad_r = str(w_dis["paddle_raw"]).strip()
+            paddle_note = (
+                f"Col {c_idx} '{col_hdr}' [scan p. {sp}]: VLM='{raw_val}' vs Paddle='{pad_r}'"
+            )
+        base_instr = _build_verification_instruction(il, is_illegible=True)
+        what_txt = (
+            f"Physical scan damage / [illegible] in Col {c_idx} ({col_hdr}) on scan p. {sp}: raw='{raw_val}'."
+            + (
+                f" Independent PaddleOCR read '{w_dis['paddle_raw']}' — verify zoomed crop & scan; transcribe only if visually unambiguous, else record confirmed_illegible."
+                if paddle_note and w_dis
+                else " Open zoomed crop and original scan; transcribe digit only if visually unambiguous, else record confirmed_illegible."
+            )
+        )
+        il["verification_instruction"] = base_instr
+        items.append(
             {
                 "item_type": "illegible_cell",
-                "table_id": il.get("table_id", ""),
-                "scan_page": il.get("scan_page", ""),
-                "row_index": il.get("row_index", ""),
-                "col_indices": json.dumps([il.get("col_index")]),
-                "row_label": il.get("row_label", ""),
+                "table_id": tid,
+                "table_title": str(il.get("table_title") or ""),
+                "scan_page": sp,
+                "printed_page": str(il.get("printed_page") or ""),
+                "group_path": str(il.get("group_path") or ""),
+                "row_index": r_idx,
+                "row_label": str(il.get("row_label") or ""),
+                "row_label_tidy": str(il.get("row_label_tidy") or ""),
+                "col_indices": json.dumps([c_idx]),
+                "col_indices_list": [c_idx],
+                "col_header": col_hdr,
                 "rule": "physical_illegible",
-                "printed": il.get("raw", ""),
+                "formula": f"Cell r{r_idx}×c{c_idx} ({col_hdr})",
+                "printed": raw_val,
                 "computed": "",
                 "diff": "",
-                "verification_instruction": instr,
-                "crop_relpath": il.get("crop_relpath", ""),
-                "source_page_url": il.get("source_page_url", ""),
+                "delta": "",
+                "delta_display": "",
+                "verification_instruction": base_instr,
+                "what_to_verify": what_txt,
+                "priority_tier": "P1_ILLEGIBLE",
+                "participating_scan_pages": str(sp),
+                "participating_scan_pages_list": [sp],
+                "suspect_coords_summary": f"r{r_idx}×c{c_idx} '{col_hdr}' [scan p. {sp}]='{raw_val}'",
+                "paddle_disagreements": paddle_note,
+                "crop_relpath": str(il.get("crop_relpath") or ""),
+                "extra_crop_relpaths": [],
+                "source_page_url": str(il.get("source_page_url") or ""),
+                "reviewer_decision": "",
+                "reviewer_corrected_value": "",
+                "reviewer_notes": "",
             }
         )
+
+    # 2. Tiers 2 & 3: Failed mathematical reconciliations
+    for f_item in unresolved_failures:
+        tid = str(f_item.get("table_id") or "")
+        sp = int(f_item.get("scan_page", 0) or 0)
+        r_idx_raw = f_item.get("row_index")
+        r_idx_int = None if r_idx_raw in (None, "") else int(r_idx_raw)
+        c_list = [int(c) for c in (f_item.get("col_indices") or [])]
+        rule = str(f_item.get("rule") or "")
+        printed_v = f_item.get("printed")
+        computed_v = f_item.get("computed")
+        diff_v = f_item.get("diff")
+        delta_num: float | None = None
+        if printed_v not in (None, "") and computed_v not in (None, ""):
+            delta_num = round(float(printed_v) - float(computed_v), 6)
+            if abs(delta_num - round(delta_num)) < 1e-6:
+                delta_val: int | float | str = round(delta_num)
+            else:
+                delta_val = round(delta_num, 4)
+        else:
+            delta_val = ""
+        delta_disp = _fmt_signed_delta(delta_num)
+
+        part_coords: list[dict[str, Any]] = list(f_item.get("participating_coords") or [])
+        part_sps = sorted(
+            {int(pc["scan_page"]) for pc in part_coords if pc.get("scan_page") is not None}
+            or {sp}
+        )
+
+        # Match participating coordinates against independent PaddleOCR witness splits
+        matched_splits: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+        agreed_count = 0
+        for pc in part_coords:
+            ckey = (tid, int(pc["row_index"]), int(pc["col_index"]))
+            if ckey in witness_disagreements:
+                w = witness_disagreements[ckey]
+                # Rank splits whose numeric difference matches |delta| closest first!
+                p_num = w.get("primary_numeric")
+                w_num = w.get("paddle_numeric")
+                if delta_num is not None and p_num is not None and w_num is not None:
+                    w_diff = abs(float(w_num) - float(p_num))
+                    closeness = abs(w_diff - abs(delta_num))
+                else:
+                    closeness = 1e12
+                matched_splits.append((closeness, pc, w))
+            elif ckey in witness_agreed:
+                agreed_count += 1
+
+        matched_splits.sort(
+            key=lambda item: (item[0], int(item[1]["scan_page"]), int(item[1]["row_index"]), int(item[1]["col_index"]))
+        )
+
+        extra_crops: list[str] = []
+        seen_extra_sps: set[int] = {sp}
+        split_descriptions: list[str] = []
+        for _closeness, pc, w in matched_splits:
+            c_i = int(pc["col_index"])
+            r_i = int(pc["row_index"])
+            c_sp = int(w.get("scan_page") or pc.get("scan_page") or sp)
+            c_hdr = str(pc.get("col_header") or w.get("column_header") or f"Col {c_i}")
+            r_lbl_pc = str(pc.get("row_label") or w.get("row_label") or "").strip()
+            row_prefix = (
+                f"Row {r_i}{f' {r_lbl_pc!r}' if r_lbl_pc else ''}, "
+                if (r_idx_int is None or r_i != r_idx_int)
+                else ""
+            )
+            split_descriptions.append(
+                f"{row_prefix}Col {c_i} '{c_hdr}' [scan p. {c_sp}]: "
+                f"VLM='{w.get('primary_raw', '')}' vs Paddle='{w.get('paddle_raw', '')}'"
+            )
+            if c_sp not in seen_extra_sps and len(extra_crops) < 2:
+                seen_extra_sps.add(c_sp)
+                ex_rel, _ = _ensure_crop_thumbnail(
+                    out_dir=out_dir,
+                    scans_dir=scans_dir,
+                    scan_page=c_sp,
+                    row_index=pc.get("local_row_index", r_i),
+                    total_rows=page_row_count_by_scan.get(c_sp, max(1, int(f_item.get("table_total_rows", 40)))),
+                    col_index=pc.get("local_col_index", c_i),
+                    n_cols=int(pc.get("local_n_cols", 0)),
+                    kind="fail",
+                    crop_cache=crop_cache,
+                    table_y_bounds=paddle_y_bounds.get(c_sp),
+                )
+                if ex_rel and ex_rel != f_item.get("crop_relpath"):
+                    extra_crops.append(ex_rel)
+
+        if len(split_descriptions) > 4:
+            paddle_dis_str = (
+                " | ".join(split_descriptions[:4])
+                + f" (+{len(split_descriptions) - 4} more witness splits)"
+            )
+        else:
+            paddle_dis_str = " | ".join(split_descriptions)
+
+        # Build concise participating / suspect cell coordinate summary with true scan_page
+        if len(part_coords) <= 6:
+            coord_parts = [
+                f"r{pc['row_index']}×c{pc['col_index']} '{pc['col_header']}' [scan p. {pc['scan_page']}]='{pc['raw_text']}'"
+                for pc in part_coords
+            ]
+            suspect_summary = "; ".join(coord_parts)
+        else:
+            lhs_pc = part_coords[0] if part_coords else None
+            lead = (
+                [
+                    f"Summary r{lhs_pc['row_index']}×c{lhs_pc['col_index']} '{lhs_pc['col_header']}' [scan p. {lhs_pc['scan_page']}]='{lhs_pc['raw_text']}'"
+                ]
+                if lhs_pc
+                else []
+            )
+            for _cl, sp_pc, _w in matched_splits[:3]:
+                lead.append(
+                    f"Suspect r{sp_pc['row_index']}×c{sp_pc['col_index']} '{sp_pc['col_header']}' [scan p. {sp_pc['scan_page']}]='{sp_pc['raw_text']}'"
+                )
+            lead.append(
+                f"across {len(part_coords)} participating cells on scan p. {', '.join(str(x) for x in part_sps)}"
+            )
+            suspect_summary = "; ".join(lead)
+
+        base_instr = str(
+            f_item.get("verification_instruction") or _build_verification_instruction(f_item)
+        )
+        f_item["verification_instruction"] = base_instr
+        has_fn_hint = bool(f_item.get("has_footnote_hint"))
+
+        if matched_splits:
+            priority_tier = "P2_WITNESS_SPLIT_MATH_FAIL"
+            top_split = split_descriptions[0]
+            what_txt = (
+                f"Witness-split math failure (Δ = {delta_disp}: Extracted LHS {_fmt_review_num(printed_v)} vs Computed RHS {_fmt_review_num(computed_v)}). "
+                f"Inspect suspect cell first -> {top_split}. "
+                "If scan confirms OCR misread, enter true printed figure in reviewer_corrected_value (decision=ocr_error_fix); "
+                "if printed page itself has an arithmetic typo, keep diplomatic value (decision=confirmed_historical_erratum)."
+            )
+        else:
+            priority_tier = "P3_PRINTED_ERRATUM_CANDIDATE"
+            witness_clause = (
+                f"Both VLM and PaddleOCR agree on {agreed_count}/{len(part_coords)} participating cell(s)"
+                if agreed_count > 0 and len(part_coords) > 0
+                else "Single-witness math discrepancy (unmatched in PaddleOCR)"
+            )
+            fn_clause = (
+                " Check bottom-of-page */†/@ footnotes first (footnote marker detected on row/page — e.g. 'Includes ...')."
+                if has_fn_hint
+                else " Check bottom-of-page footnotes for special inclusions/exclusions."
+            )
+            what_txt = (
+                f"{witness_clause} despite algebraic residual Δ = {delta_disp} "
+                f"(Extracted LHS {_fmt_review_num(printed_v)} vs Computed RHS {_fmt_review_num(computed_v)})."
+                f"{fn_clause} If printed digits genuinely fail to sum, DO NOT alter diplomatic value — record confirmed_historical_erratum."
+            )
+
+        items.append(
+            {
+                "item_type": "math_discrepancy",
+                "table_id": tid,
+                "table_title": str(f_item.get("table_title") or ""),
+                "scan_page": sp,
+                "printed_page": str(f_item.get("printed_page") or ""),
+                "group_path": str(f_item.get("group_path") or ""),
+                "row_index": "" if r_idx_int is None else r_idx_int,
+                "row_label": str(f_item.get("row_label") or ""),
+                "row_label_tidy": str(f_item.get("row_label_tidy") or ""),
+                "col_indices": json.dumps(c_list),
+                "col_indices_list": c_list,
+                "col_header": str(f_item.get("col_header") or ""),
+                "rule": rule,
+                "formula": str(f_item.get("formula") or rule),
+                "printed": "" if printed_v is None else printed_v,
+                "computed": "" if computed_v is None else computed_v,
+                "diff": "" if diff_v is None else diff_v,
+                "delta": delta_val,
+                "delta_display": delta_disp,
+                "verification_instruction": base_instr,
+                "what_to_verify": what_txt,
+                "priority_tier": priority_tier,
+                "participating_scan_pages": ";".join(str(x) for x in part_sps),
+                "participating_scan_pages_list": part_sps,
+                "suspect_coords_summary": suspect_summary,
+                "paddle_disagreements": paddle_dis_str,
+                "crop_relpath": str(f_item.get("crop_relpath") or ""),
+                "extra_crop_relpaths": extra_crops,
+                "source_page_url": str(f_item.get("source_page_url") or ""),
+                "reviewer_decision": "",
+                "reviewer_corrected_value": "",
+                "reviewer_notes": "",
+            }
+        )
+
+    items.sort(
+        key=lambda r: (
+            _PRIORITY_RANK.get(str(r.get("priority_tier") or ""), 9),
+            int(r["scan_page"]) if str(r.get("scan_page")).isdigit() else 0,
+            str(r.get("table_id") or ""),
+            int(r["row_index"]) if str(r.get("row_index")).isdigit() else -1,
+        )
+    )
+    return items
+
+
+def _write_verification_queue_csv(
+    out_dir: Path,
+    review_items: list[dict[str, Any]],
+) -> Path:
+    """Write complete, uncapped backward-compatible `verification_queue.csv` with reviewer workflow columns."""
+    q_path = out_dir / "verification_queue.csv"
+    rows_out = [{k: item.get(k, "") for k in VERIFICATION_QUEUE_FIELDNAMES} for item in review_items]
     with q_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w = csv.DictWriter(f, fieldnames=VERIFICATION_QUEUE_FIELDNAMES)
         w.writeheader()
         w.writerows(rows_out)
     return q_path
+
+
+def _write_human_review_guide_md(
+    out_dir: Path,
+    volume_meta: dict[str, Any],
+    qa_report: dict[str, Any],
+    review_items: list[dict[str, Any]],
+    total_cells: int,
+    printed_page_by_scan: dict[int, str],
+    page_title_by_scan: dict[int, str],
+    url_by_scan: dict[int, str],
+) -> Path:
+    """Generate researcher-friendly `release/HUMAN_REVIEW_GUIDE.md` with triage summary, 15s protocol & page-by-page `[ ]` checklist."""
+    bib = volume_meta.get("bibliographic") or {}
+    src = volume_meta.get("source") or {}
+    doc_id = str(qa_report.get("ia_id") or volume_meta.get("doc_id") or "")
+    title = str(bib.get("title") or doc_id or "OpenIndica Census Volume")
+    pub_year = bib.get("publication_year") or "Unspecified"
+    item_url = str(src.get("item_url") or "")
+
+    passed = int(qa_report.get("total_math_checks_passed", 0) or 0)
+    failed = int(qa_report.get("total_math_checks_failed", 0) or 0)
+    tot_checks = passed + failed
+    pr = qa_report.get("overall_math_pass_rate")
+    pr_str = (
+        "Unchecked (no additive checks)"
+        if (pr is None or tot_checks == 0)
+        else f"**{float(pr) * 100:.2f}%** (`{passed:,} / {tot_checks:,}` checks passed)"
+    )
+
+    pad_summary = qa_report.get("paddle_corpus") or {}
+    pad_rate = pad_summary.get("comparable_agreement_rate")
+    pad_agree = int(pad_summary.get("cells_agreeing", 0) or 0)
+    pad_dis = int(pad_summary.get("digit_disagreements", 0) or 0)
+    pad_str = (
+        "N/A (no PaddleOCR sidecars)"
+        if pad_rate is None
+        else f"**{float(pad_rate) * 100:.2f}%** (`{pad_agree:,} / {pad_agree + pad_dis:,}` comparable cells agreeing)"
+    )
+    heals_2d = int(qa_report.get("paddle_2d_healed_cells", 0) or 0)
+    confirmed_errata = int(qa_report.get("confirmed_print_errors", 0) or 0)
+
+    p1_items = [r for r in review_items if r.get("priority_tier") == "P1_ILLEGIBLE"]
+    p2_items = [r for r in review_items if r.get("priority_tier") == "P2_WITNESS_SPLIT_MATH_FAIL"]
+    p3_items = [r for r in review_items if r.get("priority_tier") == "P3_PRINTED_ERRATUM_CANDIDATE"]
+    total_items = len(review_items)
+
+    lines: list[str] = [
+        f"# Post-Extraction Human Review Guide — {title}",
+        "",
+        "## 1. Executive Triage Summary",
+        "",
+        f"- **Volume Title:** {title}",
+        f"- **Publication / Census Year:** `{pub_year}` · **Document ID (`doc_id`):** `{doc_id}`"
+        + (f" ([Source Archive ↗]({item_url}))" if item_url else ""),
+        (
+            f"- **Corpus Scope:** `{qa_report.get('pages_processed', 0):,}` scan pages · "
+            f"`{qa_report.get('tables_assembled', 0):,}` assembled tables · `{total_cells:,}` tidy cells"
+        ),
+        f"- **Algebraic Math Reconciliation:** {pr_str}",
+        f"- **Independent `PaddleOCR-VL-1.8` Witness Agreement:** {pad_str}",
+        f"- **`$0` 2D Orthogonal Paddle Heals Applied:** `{heals_2d:,}` (audit trail in `paddle_ocr/healed_cells_ledger.csv`)",
+        f"- **Corroborated Historical Print Errors Already Logged:** `{confirmed_errata:,}` (`errata_ledger.csv`)",
+        "",
+        "### Priority Tier Breakdown",
+        "",
+        "| Priority Tier | Actionable Count | Definition & Reviewer ROI |",
+        "|---|---:|---|",
+        f"| **Tier 1 (`P1_ILLEGIBLE`)** | **{len(p1_items):,}** | Physical scan damage, ink blot, or spine-gutter clip (`[illegible]`). Transcribe only if unambiguously readable on original scan. |",
+        f"| **Tier 2 (`P2_WITNESS_SPLIT_MATH_FAIL`)** | **{len(p2_items):,}** | **Highest ROI for OCR fixes:** Equation failed algebraically AND primary VLM (`muse-ember-1.1`) vs. `PaddleOCR-VL-1.8` disagree on >= 1 participating cell. Pinpoints the exact suspect cell(s) out of 10+ addends! |",
+        f"| **Tier 3 (`P3_PRINTED_ERRATUM_CANDIDATE`)** | **{len(p3_items):,}** | Equation failed algebraically even though VLM & Paddle agree on the digits (or single-witness). Often a genuine 19th/20th-century typesetter arithmetic erratum or `*`/`†` footnote inclusion. |",
+        f"| **Total Actionable Review Items** | **{total_items:,}** | 100% listed uncapped in [`verification_queue.csv`](verification_queue.csv) and [`volume_tables.xlsx`](volume_tables.xlsx) (`Reviewer_Checklist` sheet). |",
+        "",
+        "---",
+        "",
+        "## 2. 15-Second Human Reviewer Protocol (\"Where to Look & What to Verify\")",
+        "",
+        "1. **Open Each Flagged Scan Page Once:** The checklist below is grouped by physical `scan_page` (`nXXXX`). Click the **zoom crop** (`crops/*.jpg`), open [`volume_reader.html`](volume_reader.html), or follow the **Source Scan URL** to verify all flagged items on that page in one pass.",
+        "2. **Use the Signed Algebraic Residual `Δ = Extracted LHS − Computed RHS`:**",
+        "   - A clean power-of-10 residual points straight to a single-digit OCR/JBIG2 swap in the corresponding place value (e.g. `Δ = -100` or `Δ = +9,000` -> check the hundreds or thousands digit for `3↔8`, `0↔9`, `1↔7`, or `6↔8`).",
+        "   - On **`P2`** items, compare `Δ` directly against the inline `VLM` vs. `PaddleOCR` reading — when their difference equals `Δ`, a 5-second crop check resolves the equation.",
+        "3. **Check Bottom-of-Page Footnotes (`*`, `†`, `‡`, `@`, `(a)`):** Historical Census totals frequently include unenumerated frontier tracts, military cantonments, or special populations noted at the foot of the page (`\"Includes ... persons\"`). If a footnote accounts for `Δ`, record `footnote_inclusion` in `reviewer_decision`.",
+        "4. **Non-Negotiable Diplomatic Archival Rule:** **Fix OCR / 1-bit JBIG2 misreads, but NEVER alter a genuine historical printing erratum just to force sums to balance.** Record your verdict in `verification_queue.csv` or the `Reviewer_Checklist` sheet of `volume_tables.xlsx` using:",
+        "   - `ocr_error_fix` — OCR misread the scan; enter the true printed value in `reviewer_corrected_value`.",
+        "   - `confirmed_historical_erratum` — Original printed typography genuinely contains a compositor/press arithmetic error; **keep the diplomatic printed value verbatim**.",
+        "   - `footnote_inclusion` — Printed difference is explained by an archival footnote/headnote; keep diplomatic value and note the footnote in `reviewer_notes`.",
+        "   - `confirmed_illegible` — Digit is physically destroyed/unreadable on the scan; retain `[illegible]`.",
+        "",
+        "---",
+        "",
+    ]
+
+    if total_items == 0:
+        lines.extend(
+            [
+                "## 3. Page-by-Page Actionable Checklist",
+                "",
+                "> **100% Automated Closure:** Zero `[illegible]` cells and zero unresolved mathematical discrepancies remain in this release.",
+                "",
+            ]
+        )
+        guide_path = out_dir / "HUMAN_REVIEW_GUIDE.md"
+        guide_path.write_text("\n".join(lines), encoding="utf-8")
+        return guide_path
+
+    # Page Hotspot Summary Table (top pages by review item count)
+    by_page_counts: dict[int, dict[str, int]] = {}
+    for r in review_items:
+        sp_i = int(r["scan_page"]) if str(r.get("scan_page")).isdigit() else 0
+        slot = by_page_counts.setdefault(sp_i, {"P1": 0, "P2": 0, "P3": 0, "total": 0})
+        tier = str(r.get("priority_tier") or "")
+        if tier == "P1_ILLEGIBLE":
+            slot["P1"] += 1
+        elif tier == "P2_WITNESS_SPLIT_MATH_FAIL":
+            slot["P2"] += 1
+        else:
+            slot["P3"] += 1
+        slot["total"] += 1
+
+    hotspot_pages = sorted(
+        by_page_counts.items(),
+        key=lambda kv: (-kv[1]["total"], -kv[1]["P1"], -kv[1]["P2"], kv[0]),
+    )
+    max_hotspots = min(len(hotspot_pages), 40)
+    lines.extend(
+        [
+            f"## 3. Page Hotspot Summary ({len(hotspot_pages):,} physical scan pages with review items)",
+            "",
+            "| Physical Scan | Printed Folio | `P1` Illegible | `P2` Witness Split | `P3` Print Erratum | Total Items | Source Scan |",
+            "|---|---|---:|---:|---:|---:|---|",
+        ]
+    )
+    for sp_i, cnts in hotspot_pages[:max_hotspots]:
+        pp_i = printed_page_by_scan.get(sp_i) or "-"
+        surl_i = _resolve_scan_url(sp_i, doc_id, url_by_scan=url_by_scan, item_url=item_url)
+        link_txt = f"[Open scan ↗]({surl_i})" if surl_i else "-"
+        lines.append(
+            f"| `n{sp_i:04d}` (scan `{sp_i}`) | `{pp_i}` | {cnts['P1']} | {cnts['P2']} | {cnts['P3']} | **{cnts['total']}** | {link_txt} |"
+        )
+    if len(hotspot_pages) > max_hotspots:
+        lines.append(
+            f"| *... {len(hotspot_pages) - max_hotspots:,} additional scan pages ...* | — | — | — | — | — | See `verification_queue.csv` |"
+        )
+    lines.extend(["", "---", ""])
+
+    # Scale guard: <= 400 items -> list 100%; > 400 items -> 100% of P1_ILLEGIBLE + top 200 P2/P3
+    is_truncated = total_items > 400
+    if is_truncated:
+        math_prioritized = [*p2_items, *p3_items][:200]
+        checklist_items = [*p1_items, *math_prioritized]
+    else:
+        checklist_items = list(review_items)
+
+    lines.append("## 4. Page-by-Page Actionable Checklist")
+    lines.append("")
+    if is_truncated:
+        lines.extend(
+            [
+                f"> **Colonial Scale Guard (`{total_items:,}` total items > `400`):** Showing **100% of Tier 1 (`{len(p1_items):,}` `P1_ILLEGIBLE` items)** plus the **top `200` prioritized `P2`/`P3` math items** (`{len(checklist_items):,}` items below), grouped by physical `scan_page`. For the **complete, uncapped `{total_items:,}`-item queue**, open [`verification_queue.csv`](verification_queue.csv) or [`volume_tables.xlsx`](volume_tables.xlsx) (`Reviewer_Checklist` worksheet).",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"> Showing **100% (`{total_items:,} / {total_items:,}`)** of actionable review items grouped by physical `scan_page`.",
+                "",
+            ]
+        )
+
+    items_by_scan: dict[int, list[dict[str, Any]]] = {}
+    for item in checklist_items:
+        sp_i = int(item["scan_page"]) if str(item.get("scan_page")).isdigit() else 0
+        items_by_scan.setdefault(sp_i, []).append(item)
+
+    for sp_i in sorted(items_by_scan):
+        page_list = sorted(
+            items_by_scan[sp_i],
+            key=lambda r: (
+                _PRIORITY_RANK.get(str(r.get("priority_tier") or ""), 9),
+                str(r.get("table_id") or ""),
+                int(r["row_index"]) if str(r.get("row_index")).isdigit() else -1,
+            ),
+        )
+        pp_folio = (
+            printed_page_by_scan.get(sp_i)
+            or next((str(x.get("printed_page") or "") for x in page_list if x.get("printed_page")), "")
+            or "-"
+        )
+        ttitle = (
+            page_title_by_scan.get(sp_i)
+            or next((str(x.get("table_title") or "") for x in page_list if x.get("table_title")), "")
+            or "Statistical Table"
+        )
+        surl_i = (
+            _resolve_scan_url(sp_i, doc_id, url_by_scan=url_by_scan, item_url=item_url)
+            or next((str(x.get("source_page_url") or "") for x in page_list if x.get("source_page_url")), "")
+        )
+        scan_hdr_link = f" · [Source Scan ↗]({surl_i})" if surl_i else ""
+
+        lines.append(
+            f"### Scan Page `n{sp_i:04d}` (Scan `{sp_i}` · Printed Folio: `{pp_folio}`){scan_hdr_link}"
+        )
+        lines.append(f"*Table:* **{ttitle}**")
+        lines.append("")
+
+        for it in page_list:
+            tier = str(it.get("priority_tier") or "")
+            short_b = "P1" if tier.startswith("P1") else ("P2" if tier.startswith("P2") else "P3")
+            tid = str(it.get("table_id") or "")
+            gp = str(it.get("group_path") or "").strip()
+            rlbl = str(it.get("row_label") or "").strip()
+            rtidy = str(it.get("row_label_tidy") or "").strip()
+            lbl_disp = f"{rlbl} (expanded: {rtidy})" if (rtidy and rtidy != rlbl) else (rlbl or "-")
+            geo_unit = f"`{gp}` -> `{lbl_disp}`" if (gp and gp != rlbl) else f"`{lbl_disp}`"
+            r_idx = it.get("row_index")
+
+            crop_links_md: list[str] = []
+            c_primary = str(it.get("crop_relpath") or "")
+            if c_primary:
+                crop_links_md.append(f"[`{c_primary}`]({c_primary})")
+            for ex_c in it.get("extra_crop_relpaths") or []:
+                if ex_c and ex_c != c_primary:
+                    crop_links_md.append(f"[`{ex_c}`]({ex_c})")
+            crop_str = ", ".join(crop_links_md) if crop_links_md else "*(no local crop)*"
+
+            if short_b == "P1":
+                lines.append(
+                    f"- [ ] **[{short_b}]** (`{tier}`) · Table `{tid}` · Unit: {geo_unit} (Row `{r_idx}`)"
+                )
+                lines.append(
+                    f"  - **Cell & Diplomatic Text:** {it.get('suspect_coords_summary', '')}"
+                )
+                if it.get("paddle_disagreements"):
+                    lines.append(
+                        f"  - **`PaddleOCR` Witness Reading:** `{it['paddle_disagreements']}`"
+                    )
+                lines.append(f"  - **What to Verify:** {it.get('what_to_verify', '')}")
+                lines.append(f"  - **Zoom Crop(s):** {crop_str}")
+            else:
+                part_sps = it.get("participating_scan_pages_list") or [sp_i]
+                part_sps_txt = ", ".join(f"`n{int(p):04d}`" for p in part_sps)
+                lines.append(
+                    f"- [ ] **[{short_b}]** (`{tier}`) · Table `{tid}` · Unit: {geo_unit} (Row `{r_idx}`)"
+                )
+                lines.append(
+                    f"  - **Rule & Formula:** `{it.get('rule', '')}` — {it.get('formula', '')}"
+                )
+                lines.append(
+                    f"  - **Extracted LHS vs. Computed RHS:** LHS = `{_fmt_review_num(it.get('printed'))}` · "
+                    f"Computed RHS = `{_fmt_review_num(it.get('computed'))}` · **Signed `Δ` = `{it.get('delta_display', '')}`**"
+                )
+                lines.append(
+                    f"  - **Participating Cells ({part_sps_txt}):** {it.get('suspect_coords_summary', '')}"
+                )
+                if it.get("paddle_disagreements"):
+                    lines.append(
+                        f"  - **`PaddleOCR` Witness Split:** `{it['paddle_disagreements']}`"
+                    )
+                lines.append(f"  - **What to Verify:** {it.get('what_to_verify', '')}")
+                lines.append(f"  - **Zoom Crop(s):** {crop_str}")
+        lines.append("")
+
+    guide_path = out_dir / "HUMAN_REVIEW_GUIDE.md"
+    guide_path.write_text("\n".join(lines), encoding="utf-8")
+    return guide_path
 
 
 def _write_indicator_definitions_jsonl(
@@ -2720,6 +3457,9 @@ def export_volume_release(
     item_url = str((meta.get("source") or {}).get("item_url") or "")
     url_by_scan: dict[int, str] = {}
     page_row_count_by_scan: dict[int, int] = {}
+    printed_page_by_scan: dict[int, str] = {}
+    page_title_by_scan: dict[int, str] = {}
+    page_has_footnotes_by_scan: dict[int, bool] = {}
     for rec in ordered_records:
         rec_sp = int(rec.get("scan_page", 0))
         rec_url = str(
@@ -2732,6 +3472,18 @@ def export_volume_release(
         elif item_url and "archive.org" not in item_url:
             url_by_scan[rec_sp] = f"{item_url}#page={rec_sp}"
         rec_ext = rec.get("extraction") if isinstance(rec.get("extraction"), dict) else {}
+        rec_pp = str(
+            rec_ext.get("printed_page_number")
+            or rec.get("printed_page")
+            or (rec.get("image_provenance") or {}).get("printed_page")
+            or ""
+        ).strip()
+        if rec_pp:
+            printed_page_by_scan[rec_sp] = rec_pp
+        rec_tt = str(rec_ext.get("table_title") or rec.get("table_title") or "").strip()
+        if rec_tt:
+            page_title_by_scan[rec_sp] = rec_tt
+        page_has_footnotes_by_scan[rec_sp] = bool(rec_ext.get("footnotes") or rec.get("footnotes"))
         page_row_count_by_scan[rec_sp] = max(
             1,
             sum(1 for rr in (rec_ext.get("rows") or []) if rr.get("row_type") != "section_header"),
@@ -2944,6 +3696,22 @@ def export_volume_release(
 
         rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(tbl.get("rows") or [])}
         tbl_cols = tbl.get("columns") or []
+        tbl_title_str = str(tbl.get("table_title") or "")
+        tbl_default_pp = str(tbl.get("printed_page_number") or "")
+        tbl_has_fns = bool(tbl.get("footnotes"))
+        blank_coords_set: set[tuple[int, int]] = {
+            (int(br), int(bc)) for br, bc in (getattr(rep, "blank_coords", None) or ())
+        }
+        tidy_label_by_row: dict[int, str] = {}
+        tidy_fn_by_coord: set[tuple[int, int]] = set()
+        for tr in tidy_rows_full:
+            tri = int(tr["row_index"])
+            tci = int(tr["col_index"])
+            if tri not in tidy_label_by_row:
+                tidy_label_by_row[tri] = str(tr.get("row_label_tidy") or "")
+            if tr.get("footnote_marker"):
+                tidy_fn_by_coord.add((tri, tci))
+
         page_local_col_info: dict[int, tuple[int, int]] = {}
         for _slot_half, grp_c_idxs in group_columns_by_page_half(tbl_cols):
             half_ncols = max(
@@ -2959,6 +3727,8 @@ def export_volume_release(
                     half_ncols,
                 )
 
+        prov_memo: dict[tuple[int, int, bool], tuple[int | None, int | None]] = {}
+
         for chk in rep.checks:
             if chk.status != "fail":
                 continue
@@ -2969,15 +3739,12 @@ def export_volume_release(
             )
             r_sp = p_first
             crop_ri = chk.row_index
-            if r_obj is not None and valid_chk_cols:
+            if r_obj is not None and valid_chk_cols and chk.row_index is not None:
                 resolved_pairs = [
                     (
                         ci,
-                        *resolve_cell_provenance(
-                            r_obj,
-                            tbl_cols[ci] if tbl_cols[ci].get("col_index") == ci else {**tbl_cols[ci], "col_index": ci},
-                            scan_pages,
-                            fallback_to_row_scan=False,
+                        *_memoized_cell_provenance(
+                            prov_memo, rows_by_idx, tbl_cols, scan_pages, int(chk.row_index), ci, False
                         ),
                     )
                     for ci in valid_chk_cols
@@ -2985,11 +3752,8 @@ def export_volume_release(
                 non_null = [(ci, sp_v, ri_v) for ci, sp_v, ri_v in resolved_pairs if sp_v is not None]
                 if not non_null:
                     ci0 = valid_chk_cols[0]
-                    sp0_fb, ri0_fb = resolve_cell_provenance(
-                        r_obj,
-                        tbl_cols[ci0] if tbl_cols[ci0].get("col_index") == ci0 else {**tbl_cols[ci0], "col_index": ci0},
-                        scan_pages,
-                        fallback_to_row_scan=True,
+                    sp0_fb, ri0_fb = _memoized_cell_provenance(
+                        prov_memo, rows_by_idx, tbl_cols, scan_pages, int(chk.row_index), ci0, True
                     )
                     if sp0_fb is not None:
                         non_null = [(ci0, sp0_fb, ri0_fb)]
@@ -3041,14 +3805,111 @@ def export_volume_release(
                 crop_cache=crop_cache,
                 table_y_bounds=paddle_y_bounds.get(r_sp),
             )
+
+            # Resolve exact participating cell provenance across multi-spread & vertical-continuation tables
+            if str(chk.rule).startswith("vertical_"):
+                part_rows = [
+                    int(ri)
+                    for ri in (
+                        getattr(chk, "row_indices", None)
+                        or ([chk.row_index] if chk.row_index is not None else [])
+                    )
+                    if ri is not None
+                ]
+            else:
+                part_rows = [int(chk.row_index)] if chk.row_index is not None else []
+
+            formula_str, target_col_hdr = _build_human_formula_and_target_header(
+                rule=str(chk.rule),
+                row_index=chk.row_index,
+                row_label=str(chk.row_label or ""),
+                col_indices=valid_chk_cols,
+                participating_rows=part_rows,
+                tbl_cols=tbl_cols,
+                rows_by_idx=rows_by_idx,
+            )
+
+            participating_coords: list[dict[str, Any]] = []
+            has_fn_hint = (
+                tbl_has_fns
+                or page_has_footnotes_by_scan.get(r_sp, False)
+                or bool(_GEO_FOOTNOTE_TAIL_RE.search(str(chk.row_label or "")))
+            )
+            # Order participating coords so summary/LHS cell appears first when present
+            ordered_part_rows = (
+                [int(chk.row_index), *[ri for ri in part_rows if ri != chk.row_index]]
+                if (chk.row_index is not None and int(chk.row_index) in part_rows)
+                else part_rows
+            )
+            ordered_part_cols = (
+                [valid_chk_cols[2], valid_chk_cols[0], valid_chk_cols[1]]
+                if (chk.rule == "horizontal_m_plus_f" and len(valid_chk_cols) >= 3)
+                else valid_chk_cols
+            )
+            for p_ri in ordered_part_rows:
+                p_ro = rows_by_idx.get(p_ri)
+                if p_ro is None:
+                    continue
+                p_cells = p_ro.get("cells") or []
+                for p_ci in ordered_part_cols:
+                    if (p_ri, p_ci) in blank_coords_set:
+                        continue
+                    c_sp, c_lri = _memoized_cell_provenance(
+                        prov_memo, rows_by_idx, tbl_cols, scan_pages, p_ri, p_ci, False
+                    )
+                    if c_sp is None:
+                        c_sp, c_lri = _memoized_cell_provenance(
+                            prov_memo, rows_by_idx, tbl_cols, scan_pages, p_ri, p_ci, True
+                        )
+                    cell_sp_int = int(c_sp) if c_sp is not None else r_sp
+                    if (p_ri, p_ci) in tidy_fn_by_coord or page_has_footnotes_by_scan.get(cell_sp_int, False):
+                        has_fn_hint = True
+                    l_ci, l_nc = page_local_col_info.get(p_ci, (p_ci, rep.n_columns))
+                    c_hdr_p = " > ".join(
+                        str(h) for h in (tbl_cols[p_ci].get("header_path") or []) if str(h).strip()
+                    )
+                    participating_coords.append(
+                        {
+                            "row_index": p_ri,
+                            "col_index": p_ci,
+                            "scan_page": cell_sp_int,
+                            "local_row_index": p_ri if c_lri is None else int(c_lri),
+                            "local_col_index": l_ci,
+                            "local_n_cols": l_nc,
+                            "col_header": c_hdr_p or f"Col {p_ci}",
+                            "row_label": str(p_ro.get("row_label") or ""),
+                            "raw_text": str(p_cells[p_ci]) if p_ci < len(p_cells) else "",
+                        }
+                    )
+
+            gp_str = " > ".join(str(g) for g in ((r_obj or {}).get("group_path") or []) if str(g).strip())
+            if gp_str and _GEO_FOOTNOTE_TAIL_RE.search(gp_str):
+                has_fn_hint = True
+            resolved_pp = (
+                printed_page_by_scan.get(r_sp)
+                or str((r_obj or {}).get("printed_page") or tbl_default_pp)
+            )
             unresolved_failures.append(
                 {
                     "table_id": tid,
+                    "table_title": tbl_title_str,
+                    "table_total_rows": len(tbl.get("rows") or []),
                     "scan_page": r_sp,
+                    "printed_page": resolved_pp,
+                    "group_path": gp_str,
                     "row_index": chk.row_index,
                     "row_label": chk.row_label,
+                    "row_label_tidy": (
+                        tidy_label_by_row.get(int(chk.row_index), "")
+                        if chk.row_index is not None
+                        else ""
+                    ),
                     "col_indices": chk.col_indices,
+                    "col_header": target_col_hdr or chk_col_hdr,
                     "rule": chk.rule,
+                    "formula": formula_str,
+                    "participating_coords": participating_coords,
+                    "has_footnote_hint": has_fn_hint,
                     "printed": chk.printed,
                     "computed": chk.computed,
                     "diff": chk.diff,
@@ -3059,18 +3920,25 @@ def export_volume_release(
                 }
             )
 
-        for r_idx, c_idx, raw_ill in rep.illegible_cells:
+        # Collect all [illegible] cells (including fallback scan if a custom reconciler omitted rep.illegible_cells)
+        ill_tuples: list[tuple[int, int, str]] = [
+            (int(ri), int(ci), str(rw)) for ri, ci, rw in rep.illegible_cells
+        ]
+        seen_ill_coords: set[tuple[int, int]] = {(ri, ci) for ri, ci, _ in ill_tuples}
+        for tr in tidy_rows_full:
+            if tr.get("is_illegible"):
+                t_ri, t_ci = int(tr["row_index"]), int(tr["col_index"])
+                if (t_ri, t_ci) not in seen_ill_coords:
+                    seen_ill_coords.add((t_ri, t_ci))
+                    ill_tuples.append((t_ri, t_ci, str(tr.get("raw_text") or "[illegible]")))
+
+        for r_idx, c_idx, raw_ill in ill_tuples:
             r_obj = rows_by_idx.get(r_idx)
             r_sp = p_first
             crop_ri = r_idx
             if r_obj is not None and 0 <= c_idx < len(tbl_cols):
-                col_ill = tbl_cols[c_idx]
-                col_ill_idx = col_ill if col_ill.get("col_index") == c_idx else {**col_ill, "col_index": c_idx}
-                cand_sp, cand_ri = resolve_cell_provenance(
-                    r_obj,
-                    col_ill_idx,
-                    scan_pages,
-                    fallback_to_row_scan=True,
+                cand_sp, cand_ri = _memoized_cell_provenance(
+                    prov_memo, rows_by_idx, tbl_cols, scan_pages, r_idx, c_idx, True
                 )
                 if cand_sp is not None:
                     r_sp = int(cand_sp)
@@ -3100,13 +3968,29 @@ def export_volume_release(
                 crop_cache=crop_cache,
                 table_y_bounds=paddle_y_bounds.get(r_sp),
             )
+            col_ill_meta = tbl_cols[c_idx] if 0 <= c_idx < len(tbl_cols) else {}
+            ill_hdr = " > ".join(
+                str(h) for h in (col_ill_meta.get("header_path") or []) if str(h).strip()
+            )
+            ill_pnum = str(col_ill_meta.get("printed_col_num") or "").strip()
+            ill_col_disp = f"{ill_hdr} (#{ill_pnum})" if (ill_hdr and ill_pnum) else (ill_hdr or f"Col {c_idx}")
+            gp_ill = " > ".join(str(g) for g in ((r_obj or {}).get("group_path") or []) if str(g).strip())
+            pp_ill = (
+                printed_page_by_scan.get(r_sp)
+                or str((r_obj or {}).get("printed_page") or tbl_default_pp)
+            )
             illegible_items.append(
                 {
                     "table_id": tid,
+                    "table_title": tbl_title_str,
                     "scan_page": r_sp,
+                    "printed_page": pp_ill,
+                    "group_path": gp_ill,
                     "row_index": r_idx,
                     "col_index": c_idx,
+                    "col_header": ill_col_disp,
                     "row_label": str((r_obj or {}).get("row_label") or ""),
+                    "row_label_tidy": tidy_label_by_row.get(r_idx, ""),
                     "raw": raw_ill,
                     "crop_relpath": crop_rel,
                     "source_page_url": _resolve_scan_url(
@@ -3114,6 +3998,32 @@ def export_volume_release(
                     ),
                 }
             )
+
+    # Segregated multi-format PaddleOCR secondary verification corpus (release/paddle_ocr/)
+    # Run before building review_items so P2 witness-split classification & multi-spread crops use live witness data.
+    paddle_bundle = export_paddle_corpus(
+        release_dir=out_dir,
+        page_records=ordered_records,
+        assembled_tables=assembled_tables,
+        table_ids=table_ids,
+        tidy_rows_full=all_tidy_rows_full,
+        ia_id=ia_id,
+        volume_meta=meta,
+        paddle_dir=resolved_paddle_dir,
+        healed_ledger=paddle_2d_healed,
+        source_url_by_scan=url_by_scan,
+    )
+
+    review_items = _enrich_and_classify_review_items(
+        out_dir=out_dir,
+        scans_dir=resolved_scans_dir,
+        unresolved_failures=unresolved_failures,
+        illegible_items=illegible_items,
+        paddle_bundle=paddle_bundle,
+        page_row_count_by_scan=page_row_count_by_scan,
+        paddle_y_bounds=paddle_y_bounds,
+        crop_cache=crop_cache,
+    )
 
     # Purge stale per-table CSV/Parquet files and unreferenced crops from earlier exports
     for sub_name, allowed_names in (
@@ -3132,14 +4042,14 @@ def export_volume_release(
         cref = str(er_item.get("crop_image_relpath") or "").strip().lstrip("./")
         if cref:
             referenced_crops.add(cref)
-    for f_item in unresolved_failures:
-        cref = str(f_item.get("crop_relpath") or "").strip().lstrip("./")
+    for r_item in review_items:
+        cref = str(r_item.get("crop_relpath") or "").strip().lstrip("./")
         if cref:
             referenced_crops.add(cref)
-    for il_item in illegible_items:
-        cref = str(il_item.get("crop_relpath") or "").strip().lstrip("./")
-        if cref:
-            referenced_crops.add(cref)
+        for ex_cref in r_item.get("extra_crop_relpaths") or []:
+            clean_ex = str(ex_cref or "").strip().lstrip("./")
+            if clean_ex:
+                referenced_crops.add(clean_ex)
     for tr_item in all_tidy_rows_full:
         cref = str(tr_item.get("crop_provenance_ref") or "").strip().lstrip("./")
         if cref.startswith("crops/"):
@@ -3163,7 +4073,7 @@ def export_volume_release(
     pq.write_table(combined, vol_pq, compression="zstd")
 
     # Actionable verification queue CSV & structured indicator definitions/footnotes JSONL
-    _write_verification_queue_csv(out_dir, unresolved_failures, illegible_items)
+    _write_verification_queue_csv(out_dir, review_items)
     _write_indicator_definitions_jsonl(
         out_dir,
         ordered_records,
@@ -3172,20 +4082,6 @@ def export_volume_release(
         ia_id,
         url_by_scan=url_by_scan,
         item_url=item_url,
-    )
-
-    # Segregated multi-format PaddleOCR secondary verification corpus (release/paddle_ocr/)
-    paddle_bundle = export_paddle_corpus(
-        release_dir=out_dir,
-        page_records=ordered_records,
-        assembled_tables=assembled_tables,
-        table_ids=table_ids,
-        tidy_rows_full=all_tidy_rows_full,
-        ia_id=ia_id,
-        volume_meta=meta,
-        paddle_dir=resolved_paddle_dir,
-        healed_ledger=paddle_2d_healed,
-        source_url_by_scan=url_by_scan,
     )
 
     # Geography crosswalk CSV
@@ -3240,6 +4136,17 @@ def export_volume_release(
     total_fail = sum(t["checks_failed"] for t in tables_manifest)
     overall_pr = None if (total_pass + total_fail == 0) else round(total_pass / (total_pass + total_fail), 4)
 
+    review_tier_counts = {
+        "P1_ILLEGIBLE": sum(1 for r in review_items if r.get("priority_tier") == "P1_ILLEGIBLE"),
+        "P2_WITNESS_SPLIT_MATH_FAIL": sum(
+            1 for r in review_items if r.get("priority_tier") == "P2_WITNESS_SPLIT_MATH_FAIL"
+        ),
+        "P3_PRINTED_ERRATUM_CANDIDATE": sum(
+            1 for r in review_items if r.get("priority_tier") == "P3_PRINTED_ERRATUM_CANDIDATE"
+        ),
+        "total": len(review_items),
+    }
+
     qa_report: dict[str, Any] = {
         "ia_id": ia_id,
         "page_range": [start_scan, end_scan],
@@ -3256,6 +4163,7 @@ def export_volume_release(
         "paddle_2d_healed_cells": len(paddle_2d_healed or []),
         "unresolved_discrepancies": len(unresolved_failures),
         "illegible_cells": len(illegible_items),
+        "review_tier_counts": review_tier_counts,
         "geography_entities": len(geo_rows),
         "total_math_checks_passed": total_pass,
         "total_math_checks_failed": total_fail,
@@ -3269,6 +4177,17 @@ def export_volume_release(
     }
     (out_dir / "QA_REPORT.json").write_text(
         json.dumps(qa_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    _write_human_review_guide_md(
+        out_dir=out_dir,
+        volume_meta=meta,
+        qa_report=qa_report,
+        review_items=review_items,
+        total_cells=len(all_tidy_rows_full),
+        printed_page_by_scan=printed_page_by_scan,
+        page_title_by_scan=page_title_by_scan,
+        url_by_scan=url_by_scan,
     )
 
     # Narrative companion, full Markdown, HTML reader, DuckDB, SQLite FTS5, Stata .dta, Excel .xlsx, HTML QA report
@@ -3294,6 +4213,7 @@ def export_volume_release(
         tables_manifest=tables_manifest,
         ia_id=ia_id,
         volume_meta=meta,
+        review_items=review_items,
     )
     _write_volume_duckdb(
         out_path=out_dir / "volume.duckdb",
@@ -3326,6 +4246,7 @@ def export_volume_release(
         errata_rows=normalized_errata,
         geo_rows=geo_rows,
         table_export_items=table_export_items,
+        review_items=review_items,
     )
     _write_verification_report_html(
         out_dir=out_dir,
@@ -3368,6 +4289,7 @@ def export_volume_release(
     )
     extra_resources = [
         {"name": "release-readme", "path": "README.md", "format": "md", "mediatype": "text/markdown"},
+        {"name": "human-review-guide", "path": "HUMAN_REVIEW_GUIDE.md", "format": "md", "mediatype": "text/markdown"},
         {"name": "volume-tidy-parquet", "path": "volume_tidy.parquet", "profile": "tabular-data-resource", "format": "parquet", "mediatype": "application/vnd.apache.parquet"},
         {"name": "volume-duckdb", "path": "volume.duckdb", "format": "duckdb", "mediatype": "application/octet-stream"},
         {"name": "volume-sqlite", "path": "volume.sqlite", "format": "sqlite", "mediatype": "application/vnd.sqlite3"},

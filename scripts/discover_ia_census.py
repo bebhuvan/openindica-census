@@ -17,7 +17,7 @@ import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOGS_DIR = ROOT / "catalogs"
-OPENINDICA_CATALOGS = Path("/home/bebhuvan/Documents/OpenIndica/catalogs")
+OPENINDICA_CATALOGS = ROOT.parent / "OpenIndica" / "catalogs"
 
 DECADES = [
     ("1871-72", 'title:(census) AND title:(1871 OR 1872) AND (india OR bengal OR madras OR bombay OR panjab OR punjab OR oudh OR "north-western" OR "central provinces" OR berar OR mysore OR burma)'),

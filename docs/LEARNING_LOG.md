@@ -1,6 +1,6 @@
 # OpenIndica-Census — Engineering Learning Log
 
-> **Last Verified:** 2026-12-23 (Phase A Fresh-Eyes `$0` Audit + Phase B 1951 / 1961 / 1981 All-India Live Samples + 766-Page 1872 Bombay Re-Assembly)
+> **Last Verified:** 2026-12-24 (Waves 1–3 Multi-Era Post-1950 Hardening + `$0` Post-Extraction Human Reviewer Package Across All 8 Releases `1872–1991`)
 
 ---
 
@@ -130,6 +130,18 @@
   - **Right-Label-Aware `html_table_to_schema` & Pre-Crop `$0` 2D Paddle Healing (`paddle_client.py`, `pipeline.py`):** `_choose_label_split` + `_is_col_number_header_row` strip right-hand `(T/R/U, Unit Name)` stubs (`1971` recto Paddle match `38.17% -> 87.37%` @ `92.10%` agreement, `10` `$0` 2D heals), and `_verify_errata_with_zoomed_crops` runs `$0` 2D Paddle healing before paid VLM crops.
   - **Anti-Transplant, Anti-Illegible, Anchor-Driven Crops & Cost Circuit-Breakers (`tiling.py`, `pipeline.py`):** Leaf-header-preserving `detect_table_layout`, Paddle Y-anchored `crop_row_band` (`context_rows >= 3` on `>= 35`-row tables), named-row & numeric-only `_match_crop_row_to_table_row`, `illegible_cells` non-increase guards, `>= 50%` one-sided multi-column rule circuit-breaker, and `jbig2_detected=True` Stage-B gating (`<= 4` target cells).
   - **Multi-Era Reconciliation, Missingness Schema, Dittos & Scale-Ready Export (`reconcile.py`, `prompts.py`, `export.py`, `provenance.py`, `llm_clients.py`):** Canonical 0-based `col_index`/`row_index`, `ParsedCell.is_blank` (`""` -> `value_numeric=None, is_nil=False`, `0` blank `verified_exact` cells) + `is_unavailable`/`is_not_applicable` booleans across all stores, two-tier Urban Agglomeration (`U.A. == sum((a)..)` & `(a) == sum((i)..)`) + cross-spread PCA worker checks, Roman/parenthesized folios, sex-brace & outer-collectorate ditto state machine, `group_path` geography entity promotion, atomic temp+`os.replace` writes, self-healing resume + `.paddle.json` backfill, 0-based IA leaves, 60s-safe 429 retry + shared thread-safe clients, single-pass tidy/Parquet streaming SQLite build, `500`-sheet Excel cap, and stale release/crop purge (`1872` `MANIFEST.sha256`: `12,866 -> 8,737` files).
+
+---
+
+## 8. 2026-12-24 — Post-Extraction Human Reviewer Package & Public Repository Polish (`$0.00` spent)
+
+- **3-Tier Post-Extraction Human Review Architecture (`export.py`, `narrative.py`, `paddle_corpus.py`, `provenance.py`, `tests/test_human_review_guide.py`):**
+  - Every `export_volume_release` run now classifies actionable human review items across all participating horizontal and vertical addend cells (`resolve_cell_provenance` across N-spread chains & vertical continuations) into:
+    1. **`P1_ILLEGIBLE`** — `[illegible]` cells across **all** table columns (including non-additive/code columns, catching `+24` additional `[illegible]` cells on `1872` = `2,252` total), paired with zoomed gutter/row crops and any independent `PaddleOCR-VL-1.8` reading.
+    2. **`P2_WITNESS_SPLIT_MATH_FAIL`** — Failed algebraic equations where primary VLM (`muse-ember-1.1`) and `PaddleOCR-VL-1.8` split on >= 1 participating cell, ranked by closeness to signed residual `|Δ| = |Extracted LHS − Computed RHS|` and generating extra zoom crops when witness-split cells live on Spread 2/3 pages (`157` of `222` math fails on `1971 Union PCA`, `2` of `6` on `1951`, and `2,790` on `1872` pinpointed automatically!).
+    3. **`P3_PRINTED_ERRATUM_CANDIDATE`** — Failed equations where witnesses agree on the printed digits (or single-witness), guiding reviewers to check bottom-of-page `*`/`†` footnotes (e.g., `1981 PCA` `INDIA * ‡ ††` `Δ = +90,839 km²` J&K footnote; `1991 Religion` `INDIA * @` `Δ = +16,052`) or record `confirmed_historical_erratum` without altering diplomatic figures.
+  - Emits `release/HUMAN_REVIEW_GUIDE.md` (with `> 400`-item colonial scale guard), backward-compatible 24-column `release/verification_queue.csv`, `Reviewer_Checklist` worksheet in `release/volume_tables.xlsx`, and collapsible `Human Review Checklist` triage card in `release/volume_reader.html`.
+  - Refreshed all `8/8` multi-era releases (`$0.00` API spend; `8/8` `sha256sum -c --quiet MANIFEST.sha256` PASS; `68/68` tests passing; `0` ruff errors) and removed local-machine path leaks (`eval/benchmark.py`, `scripts/discover_ia_census.py`) for public GitHub readiness.
 
 
 

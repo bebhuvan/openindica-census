@@ -937,11 +937,31 @@ def export_paddle_corpus(
         ww.writerows(comp_rows)
 
     n_compared = len(comp_rows)
-    n_agree = sum(
-        1 for r in comp_rows if r["comparison_status"] in ("exact_match", "numeric_match")
-    )
-    n_disagree = sum(1 for r in comp_rows if r["comparison_status"] == "digit_disagreement")
-    n_unmatched = sum(1 for r in comp_rows if r["comparison_status"] == "unmatched_in_paddle")
+    n_agree = 0
+    n_disagree = 0
+    n_unmatched = 0
+    witness_disagreements: dict[tuple[str, int, int], dict[str, Any]] = {}
+    witness_agreed_coords: set[tuple[str, int, int]] = set()
+    for r in comp_rows:
+        cst = r["comparison_status"]
+        coord_key = (str(r["table_id"]), int(r["row_index"]), int(r["col_index"]))
+        if cst in ("exact_match", "numeric_match"):
+            n_agree += 1
+            witness_agreed_coords.add(coord_key)
+        elif cst == "digit_disagreement":
+            n_disagree += 1
+            witness_disagreements[coord_key] = {
+                "scan_page": int(r["scan_page"]),
+                "printed_page": str(r["printed_page"] or ""),
+                "row_label": str(r["row_label"] or ""),
+                "column_header": str(r["column_header"] or ""),
+                "primary_raw": str(r["primary_raw"] or ""),
+                "primary_numeric": r["primary_numeric"],
+                "paddle_raw": str(r["paddle_raw"] or ""),
+                "paddle_numeric": r["paddle_numeric"],
+            }
+        elif cst == "unmatched_in_paddle":
+            n_unmatched += 1
     comp_rows.clear()
     comparable = n_agree + n_disagree
     agree_rate = None if comparable == 0 else round(n_agree / comparable, 4)
@@ -977,6 +997,8 @@ def export_paddle_corpus(
         "witness_comparison_csv": comp_csv,
         "healed_cells_csv": healed_csv,
         "healed_cells_rows": healed_rows_out,
+        "witness_disagreements": witness_disagreements,
+        "witness_agreed_coords": witness_agreed_coords,
         "summary": {
             "pages_count": len(jsonl_lines),
             "table_blocks_exported": html_files_written,
