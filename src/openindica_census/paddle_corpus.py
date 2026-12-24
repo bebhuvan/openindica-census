@@ -15,6 +15,8 @@ from __future__ import annotations
 import csv
 import html as html_lib
 import json
+import re
+import shutil
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,10 @@ from openindica_census.reconcile import (
     is_integer_count_column,
     parse_census_number,
     reconcile_table,
+)
+from openindica_census.stitch import (
+    group_columns_by_page_half,
+    resolve_cell_provenance,
 )
 
 PADDLE_TABLES_ARROW_SCHEMA = pa.schema(
@@ -112,11 +118,45 @@ WITNESS_COMPARISON_ARROW_SCHEMA = pa.schema(
 )
 
 
+_LATEX_INF_RE = re.compile(r"\$?\s*\\+infty\s*\$?", re.IGNORECASE)
+_UNICODE_DASH_TRANS = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+    }
+)
+
+
+def _pick_scan_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    return int(val)
+
+
+def _norm_witness_val(raw: Any) -> str:
+    """Normalize witness cell tokens (LaTeX `$\\infty$` <-> `∞`, unicode dashes `–`/`—`/`−` <-> `-`)."""
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return ""
+    s = _LATEX_INF_RE.sub("∞", s).replace("&infin;", "∞").strip()
+    if s == "∞":
+        return "∞"
+    normed = _norm_cell_val(s)
+    if not normed:
+        return ""
+    return normed.translate(_UNICODE_DASH_TRANS)
+
+
 def _resolve_sidecar(
     rec: dict[str, Any],
     paddle_dir: Path | None,
 ) -> Path | None:
-    scan_page = int(rec.get("scan_page", 0))
+    scan_page = _pick_scan_int(rec.get("scan_page"), 0)
     if paddle_dir is not None:
         cand = paddle_dir / f"n{scan_page:04d}.paddle.json"
         if cand.is_file():
@@ -181,10 +221,10 @@ def extract_unified_paddle_rows(
             y_spans_match = min(heights) >= 0.6 * max(1.0, max(heights))
             row_counts = [len(g) for _, g in parser_grids]
             total_raw_w = sum(len(g[0]) for _, g in parser_grids)
-            if y_spans_match and max(row_counts) - min(row_counts) <= 3 and total_raw_w in (
-                expected_cols,
-                expected_cols + 1,
-                expected_cols + 2,
+            if (
+                y_spans_match
+                and max(row_counts) - min(row_counts) <= 3
+                and expected_cols <= total_raw_w <= expected_cols + 3
             ):
                 min_r = min(row_counts)
                 joined_html_rows = []
@@ -233,7 +273,7 @@ def match_primary_rows_to_paddle(
 
     pad_norm_lbls = [_norm_label(str(pr.get("row_label") or "")) for pr in paddle_rows]
     pad_norm_cells = [
-        [_norm_cell_val(c) for c in (pr.get("cells") or [])] for pr in paddle_rows
+        [_norm_witness_val(c) for c in (pr.get("cells") or [])] for pr in paddle_rows
     ]
 
     used_paddle: set[int] = set()
@@ -243,7 +283,7 @@ def match_primary_rows_to_paddle(
         p_lbl = _norm_label(str(prow.get("row_label") or ""))
         p_cells_all = prow.get("cells") or []
         p_vals = [
-            _norm_cell_val(p_cells_all[c]) if 0 <= c < len(p_cells_all) else ""
+            _norm_witness_val(p_cells_all[c]) if 0 <= c < len(p_cells_all) else ""
             for c in primary_local_cols
         ]
         p_rel = p_idx / n_prim
@@ -360,44 +400,42 @@ def heal_tables_with_2d_paddle_witness(
         }
 
         # Build Paddle cell candidate lookup: (row_index, global_col_index) -> (pad_raw, score, scan_page)
-        default_scans = [int(p) for p in (tbl.get("source_scan_pages") or [])]
-        default_verso = default_scans[0] if default_scans else 0
-        default_recto = default_scans[1] if len(default_scans) >= 2 else default_verso
-        has_halves = any(c.get("spread_half") in ("verso", "recto") for c in cols)
-        half_groups: list[tuple[str, list[int]]] = []
-        if has_halves:
-            v_idxs = [i for i, c in enumerate(cols) if c.get("spread_half") != "recto"]
-            r_idxs = [i for i, c in enumerate(cols) if c.get("spread_half") == "recto"]
-            if v_idxs:
-                half_groups.append(("verso", v_idxs))
-            if r_idxs:
-                half_groups.append(("recto", r_idxs))
-        else:
-            half_groups.append(("single", list(range(len(cols)))))
+        default_scans = [int(p) for p in (tbl.get("source_scan_pages") or [])] or [0]
+        half_groups = group_columns_by_page_half(cols)
 
         paddle_candidates: dict[tuple[int, int], tuple[str, float, int]] = {}
-        for half_kind, col_idxs in half_groups:
-            by_sp: dict[int, list[dict[str, Any]]] = {}
+        for _slot_half, col_idxs in half_groups:
+            by_sp_and_cols: dict[tuple[int, tuple[int, ...]], list[dict[str, Any]]] = {}
             for r in data_rows:
-                sp = int(
-                    (r.get("recto_source_scan_page") or default_recto)
-                    if half_kind == "recto"
-                    else (r.get("source_scan_page") or default_verso)
-                )
-                by_sp.setdefault(sp, []).append(r)
+                row_sp: int | None = None
+                active_cols: list[int] = []
+                for g_ci in col_idxs:
+                    c_obj = cols[g_ci]
+                    c_with_idx = c_obj if c_obj.get("col_index") == g_ci else {**c_obj, "col_index": g_ci}
+                    c_sp, _ = resolve_cell_provenance(
+                        r, c_with_idx, default_scans, fallback_to_row_scan=False
+                    )
+                    if c_sp is not None:
+                        if row_sp is None:
+                            row_sp = c_sp
+                        if c_sp == row_sp:
+                            active_cols.append(g_ci)
+                if row_sp is not None and active_cols:
+                    by_sp_and_cols.setdefault((row_sp, tuple(active_cols)), []).append(r)
 
-            for sp, sp_rows in by_sp.items():
+            for (sp, active_col_tuple), sp_rows in by_sp_and_cols.items():
+                active_col_list = list(active_col_tuple)
                 pres = _get_paddle(sp)
                 if pres is None:
                     continue
-                pad_rows = extract_unified_paddle_rows(pres, expected_cols=len(col_idxs))
-                matched = match_primary_rows_to_paddle(sp_rows, col_idxs, pad_rows)
+                pad_rows = extract_unified_paddle_rows(pres, expected_cols=len(active_col_list))
+                matched = match_primary_rows_to_paddle(sp_rows, active_col_list, pad_rows)
                 for l_pos, (pad_r, m_score) in matched.items():
                     if m_score < 0.55:
                         continue
                     r_idx = int(sp_rows[l_pos].get("row_index", l_pos))
                     pad_cells = pad_r.get("cells") or []
-                    for local_ci, global_ci in enumerate(col_idxs):
+                    for local_ci, global_ci in enumerate(active_col_list):
                         if local_ci < len(pad_cells):
                             paddle_candidates[(r_idx, global_ci)] = (
                                 str(pad_cells[local_ci]).strip(),
@@ -543,40 +581,38 @@ def build_witness_comparison_rows(
         if not cols or not rows:
             continue
 
-        default_scans = [int(p) for p in (tbl.get("source_scan_pages") or [])]
-        default_verso = default_scans[0] if default_scans else 0
-        default_recto = default_scans[1] if len(default_scans) >= 2 else default_verso
+        default_scans = [int(p) for p in (tbl.get("source_scan_pages") or [])] or [0]
+        half_groups = group_columns_by_page_half(cols)
 
-        has_spread_halves = any(c.get("spread_half") in ("verso", "recto") for c in cols)
-        half_groups: list[tuple[str, list[int]]] = []
-        if has_spread_halves:
-            v_idxs = [i for i, c in enumerate(cols) if c.get("spread_half") != "recto"]
-            r_idxs = [i for i, c in enumerate(cols) if c.get("spread_half") == "recto"]
-            if v_idxs:
-                half_groups.append(("verso", v_idxs))
-            if r_idxs:
-                half_groups.append(("recto", r_idxs))
-        else:
-            half_groups.append(("single", list(range(len(cols)))))
-
-        for half_kind, col_idxs in half_groups:
-            # Group rows by the physical scan page for this half
-            rows_by_scan: dict[int, list[dict[str, Any]]] = {}
+        for _slot_half, col_idxs in half_groups:
+            # Group rows by the physical scan page and active non-synthesized columns for this page half
+            rows_by_scan_and_cols: dict[tuple[int, tuple[int, ...]], list[dict[str, Any]]] = {}
             for r in rows:
-                if half_kind == "recto":
-                    sp = int(r.get("recto_source_scan_page") or default_recto)
-                else:
-                    sp = int(r.get("source_scan_page") or default_verso)
-                rows_by_scan.setdefault(sp, []).append(r)
+                row_sp: int | None = None
+                active_cols: list[int] = []
+                for g_ci in col_idxs:
+                    c_obj = cols[g_ci]
+                    c_with_idx = c_obj if c_obj.get("col_index") == g_ci else {**c_obj, "col_index": g_ci}
+                    c_sp, _ = resolve_cell_provenance(
+                        r, c_with_idx, default_scans, fallback_to_row_scan=False
+                    )
+                    if c_sp is not None:
+                        if row_sp is None:
+                            row_sp = c_sp
+                        if c_sp == row_sp:
+                            active_cols.append(g_ci)
+                if row_sp is not None and active_cols:
+                    rows_by_scan_and_cols.setdefault((row_sp, tuple(active_cols)), []).append(r)
 
-            for sp, sp_rows in rows_by_scan.items():
+            for (sp, active_col_tuple), sp_rows in rows_by_scan_and_cols.items():
+                active_col_list = list(active_col_tuple)
                 pres = paddle_by_scan.get(sp)
                 pad_rows = (
-                    extract_unified_paddle_rows(pres, expected_cols=len(col_idxs))
+                    extract_unified_paddle_rows(pres, expected_cols=len(active_col_list))
                     if pres is not None
                     else []
                 )
-                matched = match_primary_rows_to_paddle(sp_rows, col_idxs, pad_rows)
+                matched = match_primary_rows_to_paddle(sp_rows, active_col_list, pad_rows)
                 src_url = url_map.get(sp) or (
                     f"{default_item_url}#page={sp}" if (default_item_url and "archive.org" not in default_item_url)
                     else f"https://archive.org/details/{ia_id}/page/n{sp}"
@@ -593,7 +629,7 @@ def build_witness_comparison_rows(
                     pad_cells = (pad_row or {}).get("cells") or []
                     pad_lbl = str((pad_row or {}).get("row_label") or "")
 
-                    for local_ci, global_ci in enumerate(col_idxs):
+                    for local_ci, global_ci in enumerate(active_col_list):
                         col_meta = cols[global_ci]
                         chdr = " > ".join(str(h) for h in (col_meta.get("header_path") or []) if str(h).strip())
                         prim_raw = str(pcells[global_ci]) if global_ci < len(pcells) else ""
@@ -618,8 +654,8 @@ def build_witness_comparison_rows(
                             if prim_raw.strip() == pad_raw.strip():
                                 c_status = "exact_match"
                             elif (
-                                _norm_cell_val(prim_raw) != ""
-                                and _norm_cell_val(prim_raw) == _norm_cell_val(pad_raw)
+                                _norm_witness_val(prim_raw) != ""
+                                and _norm_witness_val(prim_raw) == _norm_witness_val(pad_raw)
                             ) or (
                                 prim_pc.value is not None
                                 and pad_pc.value is not None
@@ -673,11 +709,11 @@ def export_paddle_corpus(
     if legacy_loose.is_file():
         legacy_loose.unlink()
 
-    ordered = sorted(page_records, key=lambda r: int(r.get("scan_page", 0)))
+    ordered = sorted(page_records, key=lambda r: _pick_scan_int(r.get("scan_page"), 0))
     default_item_url = str((volume_meta.get("source") or {}).get("item_url") or "")
     url_map: dict[int, str] = dict(source_url_by_scan or {})
     for rec in ordered:
-        sp = int(rec.get("scan_page", 0))
+        sp = _pick_scan_int(rec.get("scan_page"), 0)
         u = str(rec.get("source_page_url") or (rec.get("image_provenance") or {}).get("source_page_url") or "")
         if u and sp not in url_map:
             url_map[sp] = u
@@ -686,6 +722,8 @@ def export_paddle_corpus(
     md_sections: list[str] = []
     table_cell_rows: list[dict[str, Any]] = []
     html_files_written = 0
+    written_html_names: set[str] = set()
+    written_csv_names: set[str] = set()
 
     p_root = release_dir / "paddle_ocr"
     html_dir = p_root / "tables_html"
@@ -695,7 +733,7 @@ def export_paddle_corpus(
     md_sections.append(f"# {title} — Independent PaddleOCR-VL-1.8 Secondary Corpus\n")
 
     for rec in ordered:
-        scan_page = int(rec.get("scan_page", 0))
+        scan_page = _pick_scan_int(rec.get("scan_page"), 0)
         sidecar = _resolve_sidecar(rec, paddle_dir)
         if sidecar is None:
             continue
@@ -767,6 +805,7 @@ def export_paddle_corpus(
                 f"{raw_html}\n</body></html>\n"
             )
             (html_dir / f"{stem}.html").write_text(html_doc, encoding="utf-8")
+            written_html_names.add(f"{stem}.html")
             html_files_written += 1
 
             parser = SimpleHTMLTableParser()
@@ -776,6 +815,7 @@ def export_paddle_corpus(
                 cw = csv.writer(cf)
                 for grow in grid:
                     cw.writerow(grow)
+            written_csv_names.add(f"{stem}.csv")
 
             cols_s, rows_s = html_table_to_schema(raw_html)
             for r_obj in rows_s:
@@ -807,7 +847,19 @@ def export_paddle_corpus(
                     )
 
     if not jsonl_lines:
+        if p_root.is_dir():
+            shutil.rmtree(p_root)
         return None
+
+    # Purge stale HTML/CSV table blocks from any earlier export into the same directory
+    if html_dir.is_dir():
+        for stale_p in html_dir.iterdir():
+            if stale_p.is_file() and stale_p.name not in written_html_names:
+                stale_p.unlink()
+    if csv_dir.is_dir():
+        for stale_p in csv_dir.iterdir():
+            if stale_p.is_file() and stale_p.name not in written_csv_names:
+                stale_p.unlink()
 
     p_root.mkdir(parents=True, exist_ok=True)
     pages_jsonl = p_root / "pages.jsonl"
@@ -816,12 +868,14 @@ def export_paddle_corpus(
     full_md = p_root / "full_document.md"
     full_md.write_text("\n---\n\n".join(md_sections) + "\n", encoding="utf-8")
 
+    paddle_cells_count = len(table_cell_rows)
     tables_pq = p_root / "paddle_tables.parquet"
     pq.write_table(
         pa.Table.from_pylist(table_cell_rows, schema=PADDLE_TABLES_ARROW_SCHEMA),
         tables_pq,
         compression="zstd",
     )
+    table_cell_rows.clear()
 
     tidy_status_lookup = {
         (str(r["table_id"]), int(r["row_index"]), int(r["col_index"])): str(r["verification_status"])
@@ -841,7 +895,7 @@ def export_paddle_corpus(
     for h in healed_ledger or []:
         t_idx = int(h.get("table_index", -1))
         tid = table_ids[t_idx] if 0 <= t_idx < len(table_ids) else str(h.get("table_id") or "")
-        sp = int(h.get("scan_page", 0))
+        sp = _pick_scan_int(h.get("scan_page"), 0)
         surl = url_map.get(sp) or (
             f"{default_item_url}#page={sp}"
             if (default_item_url and "archive.org" not in default_item_url)
@@ -888,6 +942,7 @@ def export_paddle_corpus(
     )
     n_disagree = sum(1 for r in comp_rows if r["comparison_status"] == "digit_disagreement")
     n_unmatched = sum(1 for r in comp_rows if r["comparison_status"] == "unmatched_in_paddle")
+    comp_rows.clear()
     comparable = n_agree + n_disagree
     agree_rate = None if comparable == 0 else round(n_agree / comparable, 4)
 
@@ -898,7 +953,7 @@ def export_paddle_corpus(
         "## Summary\n"
         f"- **Pages extracted:** {len(jsonl_lines)}\n"
         f"- **Table blocks exported:** {html_files_written} (`tables_html/`, `tables_csv/`)\n"
-        f"- **Total PaddleOCR table cells:** {len(table_cell_rows):,} (`paddle_tables.parquet`)\n"
+        f"- **Total PaddleOCR table cells:** {paddle_cells_count:,} (`paddle_tables.parquet`)\n"
         f"- **Primary cells cross-compared:** {n_compared:,} "
         f"({n_agree:,} agreeing, {n_disagree:,} digit disagreements, {n_unmatched:,} unmatched"
         + (f"; comparable agreement rate: **{agree_rate * 100:.2f}%**" if agree_rate is not None else "")
@@ -921,13 +976,11 @@ def export_paddle_corpus(
         "witness_comparison_parquet": comp_pq,
         "witness_comparison_csv": comp_csv,
         "healed_cells_csv": healed_csv,
-        "table_cell_rows": table_cell_rows,
-        "comparison_rows": comp_rows,
         "healed_cells_rows": healed_rows_out,
         "summary": {
             "pages_count": len(jsonl_lines),
             "table_blocks_exported": html_files_written,
-            "paddle_cells_count": len(table_cell_rows),
+            "paddle_cells_count": paddle_cells_count,
             "primary_cells_compared": n_compared,
             "cells_agreeing": n_agree,
             "digit_disagreements": n_disagree,

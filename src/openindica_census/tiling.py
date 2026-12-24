@@ -445,43 +445,52 @@ def detect_table_layout(
         tw = max(1, x_end - tx)
         th = max(1, y_end - ty)
 
-    # Locate header_bottom_y inside upper portion of table_box_px
+    # Locate header_bottom_y inside upper portion of table_box_px, making sure multi-tier leaf
+    # headers (Persons/Males/Females) and printed column-number rows (1 | 2 | 3) are NOT clipped.
     hdr_max_y = ty + min(round(0.45 * th), round(0.38 * h))
     top_rules = [y for y in h_rules if ty <= y <= hdr_max_y]
+    body_rules = [y for y in h_rules if hdr_max_y < y < ty + round(0.92 * th)]
     min_hdr_gap = max(24, round(0.045 * h))
-    colnum_min = max(10, round(0.014 * h))
-    colnum_max = max(25, round(0.040 * h))
+    colnum_min = max(10, round(0.012 * h))
+    colnum_max = max(32, round(0.055 * h))
+
+    def _advance_past_sparse_leaf_band(anchor_y: int) -> int:
+        probe_end = min(ty + th, anchor_y + max(34, round(0.055 * h)))
+        if probe_end <= anchor_y + 12:
+            return anchor_y
+        rm = dark[anchor_y + 6 : probe_end, tx : tx + tw].mean(axis=1)
+        white_gaps = np.where(rm < 0.008)[0]
+        dense_rows = np.where(rm > 0.035)[0]
+        if white_gaps.size and dense_rows.size:
+            last_white = [int(g) for g in white_gaps if g < dense_rows[-1]]
+            if last_white:
+                return anchor_y + 6 + last_white[-1]
+        return anchor_y
 
     hdr_y = min(ty + round(0.24 * th), hdr_max_y)
     if len(top_rules) >= 2:
-        found_gap = False
-        for i in range(len(top_rules) - 1):
-            if top_rules[i + 1] - top_rules[i] >= min_hdr_gap:
-                y_main = top_rules[i + 1]
-                if i + 2 < len(top_rules) and colnum_min <= (top_rules[i + 2] - y_main) <= colnum_max:
-                    hdr_y = top_rules[i + 2]
-                else:
-                    hdr_y = y_main
-                found_gap = True
-                break
-        if not found_gap:
-            hdr_y = top_rules[-1]
+        # If the table body is unruled horizontally (typical archival census layout where only
+        # header tiers & totals carry horizontal rules), every horizontal rule inside hdr_max_y
+        # belongs to the multi-level header (spanner -> leaf P/M/F -> column numbers).
+        if len(body_rules) <= 4:
+            hdr_y = _advance_past_sparse_leaf_band(top_rules[-1])
+        else:
+            found_gap = False
+            for i in range(len(top_rules) - 1):
+                if top_rules[i + 1] - top_rules[i] >= min_hdr_gap:
+                    cur_y = top_rules[i + 1]
+                    j = i + 2
+                    while j < len(top_rules) and colnum_min <= (top_rules[j] - cur_y) <= colnum_max:
+                        cur_y = top_rules[j]
+                        j += 1
+                    hdr_y = cur_y
+                    found_gap = True
+                    break
+            if not found_gap:
+                hdr_y = top_rules[-1]
     elif len(top_rules) == 1:
-        # Handle tables with a single rule above P/M/F + col numbers (e.g. 1941 style):
-        # advance past sparse subheader text if a clean whitespace valley follows below the rule.
-        r0 = top_rules[0]
-        hdr_y = r0
-        probe_end = min(ty + th, r0 + max(30, round(0.055 * h)))
-        if probe_end > r0 + 12:
-            rm = dark[r0 + 6 : probe_end, tx : tx + tw].mean(axis=1)
-            white_gaps = np.where(rm < 0.008)[0]
-            if white_gaps.size:
-                # Find the latest whitespace gap before dense body text begins
-                dense_rows = np.where(rm > 0.04)[0]
-                if dense_rows.size:
-                    last_white = [int(g) for g in white_gaps if g < dense_rows[-1]]
-                    if last_white:
-                        hdr_y = r0 + 6 + last_white[-1]
+        # Handle tables with a single rule above P/M/F + col numbers (e.g. 1941 style)
+        hdr_y = _advance_past_sparse_leaf_band(top_rules[0])
 
     hdr_y = max(ty + min(20, th // 4), min(hdr_y, ty + th - 10))
 
@@ -978,6 +987,49 @@ def merge_col_row_tiles(
     return assembled
 
 
+def _refine_body_vertical_span_from_paddle(
+    paddle_blocks: list[dict[str, Any]] | None,
+    body_start: int,
+    body_end: int,
+    img_h: int,
+) -> tuple[int, int]:
+    """Use Paddle layout block Y-anchors (`table` / body blocks) to trim bottom whitespace or bleed-through."""
+    if not paddle_blocks:
+        return body_start, body_end
+    table_y1s: list[int] = []
+    text_y0s: list[int] = []
+    text_y1s: list[int] = []
+    for blk in paddle_blocks:
+        if not isinstance(blk, dict):
+            continue
+        bbox = blk.get("block_bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        try:
+            _x0, y0, _x1, y1 = (round(float(v)) for v in bbox)
+        except (TypeError, ValueError):
+            continue
+        lbl = str(blk.get("block_label") or "").lower()
+        if lbl == "table" and y1 > body_start + 40:
+            table_y1s.append(min(img_h, y1 + max(6, round(0.008 * img_h))))
+        elif lbl not in {"header", "footer", "page_number", "number"} and y0 >= body_start - 12:
+            text_y0s.append(y0)
+            text_y1s.append(y1)
+    if table_y1s:
+        cand_end = max(table_y1s)
+        if body_start + 40 < cand_end < body_end:
+            body_end = cand_end
+    elif text_y1s:
+        cand_end = min(img_h, max(text_y1s) + max(8, round(0.01 * img_h)))
+        if body_start + 40 < cand_end < body_end:
+            body_end = cand_end
+    if text_y0s:
+        first_y0 = min(text_y0s)
+        if body_start < first_y0 <= body_start + round(0.06 * img_h):
+            body_start = max(body_start, first_y0 - 6)
+    return body_start, body_end
+
+
 def crop_row_band(
     image_path: Path | str,
     row_indices: list[int],
@@ -989,13 +1041,15 @@ def crop_row_band(
     col_indices: list[int] | None = None,
     total_cols: int | None = None,
     context_rows: int = 1,
+    layout: TableLayout | None = None,
     out_dir: Path | None = None,
     crop_id_prefix: str | None = None,
 ) -> tuple[Image.Image, CropSpec]:
     """Create a surgical zoomed crop around `row_indices` with column header (and label strip if sliced)."""
     path = Path(image_path)
     parent_sha = _file_sha256(path)
-    layout = detect_table_layout(path, paddle_blocks=paddle_blocks)
+    if layout is None:
+        layout = detect_table_layout(path, paddle_blocks=paddle_blocks)
     tx, ty, tw, th = layout.table_box_px
     hdr_y = layout.header_bottom_y
     label_x = layout.label_right_x
@@ -1009,18 +1063,26 @@ def crop_row_band(
     body_end = min(h, ty + th + round(0.015 * h))
     if body_end <= body_start + 10:
         body_end = h
-    body_h = body_end - body_start
+    body_start, body_end = _refine_body_vertical_span_from_paddle(
+        paddle_blocks,
+        body_start,
+        body_end,
+        h,
+    )
+    body_h = max(12, body_end - body_start)
 
     n_rows = max(1, total_rows)
+    # Dense tall tables (>= 35 rows) have variable district/UA spacer heights; widen context to >= 3 rows
+    eff_context = max(context_rows, 3) if n_rows >= 35 else max(0, context_rows)
     if row_indices:
-        r_min = max(0, min(n_rows - 1, min(row_indices) - max(0, context_rows)))
-        r_max = max(0, min(n_rows - 1, max(row_indices) + max(0, context_rows)))
+        r_min = max(0, min(n_rows - 1, min(row_indices) - eff_context))
+        r_max = max(0, min(n_rows - 1, max(row_indices) + eff_context))
     else:
         r_min, r_max = 0, n_rows - 1
 
-    # Add generous vertical safety margin (~0.35 row) to tolerate variable row heights
+    # Add generous vertical safety margin to tolerate variable row heights
     row_slot = body_h / n_rows
-    pad_y = max(4, round(0.35 * row_slot))
+    pad_y = max(8 if n_rows >= 35 else 4, round((0.65 if n_rows >= 35 else 0.35) * row_slot))
     crop_y0 = max(body_start, round(body_start + r_min * row_slot) - pad_y)
     crop_y1 = min(body_end, round(body_start + (r_max + 1) * row_slot) + pad_y)
     if crop_y1 <= crop_y0:

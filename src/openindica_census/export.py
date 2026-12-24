@@ -53,6 +53,10 @@ from openindica_census.reconcile import (
     is_integer_count_column,
     parse_census_number,
 )
+from openindica_census.stitch import (
+    group_columns_by_page_half,
+    resolve_cell_provenance,
+)
 
 TIDY_FIELDNAMES: list[str] = [f["name"] for f in TIDY_SCHEMA_FIELDS]
 
@@ -75,6 +79,8 @@ TIDY_ARROW_SCHEMA = pa.schema(
         ("is_nil", pa.bool_()),
         ("is_illegible", pa.bool_()),
         ("is_straddled", pa.bool_()),
+        ("is_unavailable", pa.bool_()),
+        ("is_not_applicable", pa.bool_()),
         ("footnote_marker", pa.string()),
         ("verification_status", pa.string()),
         ("crop_provenance_ref", pa.string()),
@@ -143,13 +149,57 @@ _GEO_SEX_BRACE_RE = re.compile(
     r"(?:[\s.…—–\-]*\{?\s*\b(?:males?|females?|persons|both\s+sexes)\b\s*\}?\s*)+$",
     re.IGNORECASE,
 )
-_GEO_INNER_DOTS_RE = re.compile(r"\s*[.…]{2,}\s*")
-_NON_GEO_LABEL_RE = re.compile(
-    r"^(?:total(?:\s+of\b.*|\s+population|\s+males?|\s+females?)?|grand\s+total|"
-    r"sub-?total|males?|females?|persons|both\s+sexes|approximate\s+sexual.*|"
-    r"unspecified|all\s+religions)$",
+_GEO_INNER_DOTS_RE = re.compile(r"(?:\s*[.…]){2,}\s*")
+_GEO_FOOTNOTE_TAIL_RE = re.compile(r"(?:\s*[*@†‡§‖¶])+\s*$")
+_GEO_PCA_SECTOR_SUFFIX_RE = re.compile(
+    r"^(.+?)(?:[\s—–\-]+)(?:(?<!\b[A-Za-z]\.\s)(?:T|R|U)|Total|Rural|Urban)\.?$",
     re.IGNORECASE,
 )
+_PROMOTABLE_STUB_LABEL_RE = re.compile(
+    r"^(?:t|r|u|total|rural|urban|males?|females?|persons|both\s+sexes)(?:\s+(?:areas?|sector))?$",
+    re.IGNORECASE,
+)
+_UNEXPANDED_DITTO_RE = re.compile(r"^(?:do\.?|ditto|,,)(?:[\s,.\-—–:;]|$)", re.IGNORECASE)
+_NON_GEO_LABEL_RE = re.compile(
+    r"^(?:"
+    r"t|r|u|"
+    r"total(?:\s+of\b.*|\s+population|\s+males?|\s+females?|\s+areas?|\s+sector)?|"
+    r"rural(?:\s+areas?|\s+sector|\s+population|\s+males?|\s+females?|\s+persons)?|"
+    r"urban(?:\s+areas?|\s+sector|\s+population|\s+males?|\s+females?|\s+persons)?|"
+    r"grand\s+total|sub-?total|males?|females?|persons|both\s+sexes|"
+    r"carried\s+(?:forward|over)\b.*|brought\s+(?:forward|over)\b.*|"
+    r"approximate\s+sexual.*|unspecified|all\s+religions|all\s+ages|all\s+classes|all\s+divisions|"
+    r"livelihood\s+class(?:es)?\b.*|class\s+[ivx\d]+\b.*|"
+    r"(?:under|above|over|up\s+to|exceeding|not\s+exceeding|below)\s+\d+\b.*|"
+    r"\d+\s*(?:to|and\s+under|[-–—])\s*\d+(?:\s*(?:years?|months?|days?))?|"
+    r"\d+\s*(?:\+|and\s+(?:over|above|upwards))(?:\s*years?)?|"
+    r"\d+\s*(?:years?|months?|days?)|"
+    r"age\s+not\s+stated|"
+    r"\d+|[ivxlcdm]+"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _first_not_none(*vals: Any) -> Any:
+    """Return the first value that is neither None nor empty string, preserving integer 0."""
+    for v in vals:
+        if v is not None and v != "":
+            return v
+    return None
+
+
+def _strip_unmatched_outer_parens(s: str) -> str:
+    """Strip unmatched leading/trailing parentheses without breaking `(M)` or `(a) Name (M)`."""
+    while s.startswith(")"):
+        s = s[1:].strip()
+    while s.endswith("("):
+        s = s[:-1].strip()
+    while s.startswith("(") and s.count("(") > s.count(")"):
+        s = s[1:].strip()
+    while s.endswith(")") and s.count(")") > s.count("("):
+        s = s[:-1].strip()
+    return s
 
 
 def _clean_geo_text(text: str) -> str:
@@ -158,8 +208,23 @@ def _clean_geo_text(text: str) -> str:
     s = _GEO_CONTD_RE.sub("", s)
     s = _GEO_SEX_BRACE_RE.sub("", s)
     s = _GEO_INNER_DOTS_RE.sub(" ", s)
+    s = _GEO_FOOTNOTE_TAIL_RE.sub("", s)
+    m_sec = _GEO_PCA_SECTOR_SUFFIX_RE.match(s)
+    if m_sec:
+        s = m_sec.group(1)
+    s = _GEO_FOOTNOTE_TAIL_RE.sub("", s)
     s = _DOT_LEADER_RE.sub("", s)
-    return s.strip(" {}[]()—–-,;:")
+    s = s.strip(" {}[]—–-,;:")
+    return _strip_unmatched_outer_parens(s).strip(" {}[]—–-,;:")
+
+
+def _is_non_geographic_label(raw_label: str, tidy_label: str, clean_label: str) -> bool:
+    if not clean_label:
+        return True
+    for cand in (tidy_label.strip(), clean_label):
+        if _UNEXPANDED_DITTO_RE.match(cand):
+            return True
+    return bool(_NON_GEO_LABEL_RE.match(clean_label))
 
 
 def _extract_ia_id_and_scan(source_page_url: str, table_id: str) -> tuple[str | None, int | None]:
@@ -413,8 +478,13 @@ def _build_tidy_rows(
     columns = table.get("columns") or []
     rows = table.get("rows") or []
     ia_id, url_scan = _extract_ia_id_and_scan(source_page_url, table_id)
-    table_scan_pages = table.get("source_scan_pages") or []
-    default_scan_page = int(table_scan_pages[0]) if table_scan_pages else url_scan
+    table_scan_pages = [int(p) for p in (table.get("source_scan_pages") or [])]
+    default_scan_page = table_scan_pages[0] if table_scan_pages else url_scan
+    default_scans = (
+        table_scan_pages
+        if table_scan_pages
+        else ([int(default_scan_page)] if default_scan_page is not None else [])
+    )
     default_printed_page = str(table.get("printed_page_number") or "")
     table_crop_ref = str(table.get("crop_provenance_ref") or "")
 
@@ -427,6 +497,7 @@ def _build_tidy_rows(
 
     tidy_rows: list[dict[str, Any]] = []
     prev_prefix: str | None = None
+    prev_outer_gp: str = ""
 
     for list_idx, r in enumerate(rows):
         r_idx = int(r.get("row_index", list_idx))
@@ -435,22 +506,39 @@ def _build_tidy_rows(
             prev_prefix = None
             continue
 
-        gp = " > ".join(str(x) for x in (r.get("group_path") or []))
+        raw_gp_items = [str(x) for x in (r.get("group_path") or [])]
+        gp = " > ".join(raw_gp_items)
+        cur_geo_gp = tuple(
+            cleaned_g.lower()
+            for g in raw_gp_items
+            if (cleaned_g := _clean_geo_text(g))
+            and not _is_non_geographic_label(g, g, cleaned_g)
+        )
+        cur_outer_gp = cur_geo_gp[0] if cur_geo_gp else ""
+        if prev_outer_gp and cur_outer_gp and cur_outer_gp != prev_outer_gp:
+            prev_prefix = None
+        if cur_outer_gp:
+            prev_outer_gp = cur_outer_gp
+
         raw_label = str(r.get("row_label", ""))
-        tidy_label, prev_prefix = expand_ditto_label(raw_label, prev_prefix)
+        tidy_label, prev_prefix = expand_ditto_label(raw_label, prev_prefix, row_type=r_type)
         cells = r.get("cells") or []
 
-        row_scan = r.get("source_scan_page") or r.get("scan_page") or default_scan_page
+        row_scan = _first_not_none(r.get("source_scan_page"), r.get("scan_page"), default_scan_page)
         row_scan_int = None if row_scan is None else int(row_scan)
-        recto_scan_raw = r.get("recto_source_scan_page")
-        recto_scan_int = None if recto_scan_raw is None else int(recto_scan_raw)
         row_printed = str(r.get("printed_page") or default_printed_page)
         row_crop_ref = str(r.get("crop_provenance_ref") or table_crop_ref)
 
         for c_idx, col in enumerate(columns):
             col_idx_val = int(col.get("col_index", c_idx))
-            is_recto_col = col.get("spread_half") == "recto" and recto_scan_int is not None
-            cell_scan_int = recto_scan_int if is_recto_col else row_scan_int
+            col_with_idx = col if col.get("col_index") == c_idx else {**col, "col_index": c_idx}
+            resolved_sp, _ = resolve_cell_provenance(
+                r,
+                col_with_idx,
+                default_scans,
+                fallback_to_row_scan=True,
+            )
+            cell_scan_int = row_scan_int if resolved_sp is None else resolved_sp
             cell_url = _resolve_scan_url(
                 cell_scan_int,
                 ia_id,
@@ -466,8 +554,11 @@ def _build_tidy_rows(
                 is_area_aga=is_area_aga_column(col),
                 is_integer_count=is_integer_count_column(col),
             )
+            is_blank = bool(getattr(pc, "is_blank", raw_cell.strip() == ""))
             is_straddled = _is_straddled_cell(pc, raw_cell)
             is_spanned = _is_spanned_cell(pc, raw_cell)
+            is_unavailable = bool(getattr(pc, "is_unavailable", False))
+            is_not_applicable = bool(getattr(pc, "is_not_applicable", False))
             currency_unit = str(getattr(pc, "currency_unit", None) or "")
 
             err_match = err_coord_map.get((r_idx, c_idx)) or err_coord_map.get((r_idx, col_idx_val))
@@ -484,8 +575,10 @@ def _build_tidy_rows(
                 ver_status = "flagged_discrepancy"
             elif (r_idx, c_idx) in healed_coords or (r_idx, col_idx_val) in healed_coords:
                 ver_status = "extraction_error_healed"
-            elif is_report_unchecked or (
-                (r_idx, c_idx) not in checked_coords and (r_idx, col_idx_val) not in checked_coords
+            elif (
+                is_blank
+                or is_report_unchecked
+                or ((r_idx, c_idx) not in checked_coords and (r_idx, col_idx_val) not in checked_coords)
             ):
                 ver_status = "unchecked"
             else:
@@ -507,22 +600,24 @@ def _build_tidy_rows(
                     "group_path": gp,
                     "row_label_diplomatic": raw_label,
                     "row_label_tidy": tidy_label,
-                    "col_index": col_idx_val,
+                    "col_index": c_idx,
                     "printed_col_num": str(col.get("printed_col_num", "")),
                     "header_path": header_path,
                     "raw_text": raw_cell,
-                    "value_numeric": None if is_spanned else pc.value,
+                    "value_numeric": None if (is_spanned or is_blank) else pc.value,
                     "currency_unit": currency_unit,
-                    "is_nil": bool(pc.is_nil),
+                    "is_nil": False if is_blank else bool(pc.is_nil),
                     "is_illegible": bool(pc.is_illegible),
                     "is_straddled": is_straddled,
+                    "is_unavailable": is_unavailable,
+                    "is_not_applicable": is_not_applicable,
                     "footnote_marker": pc.footnote_marker or "",
                     "verification_status": ver_status,
                     "crop_provenance_ref": crop_ref,
                     "source_page_url": cell_url,
                     "_is_spanned_placeholder": is_spanned,
-                    "_is_unavailable": bool(getattr(pc, "is_unavailable", False)),
-                    "_is_not_applicable": bool(getattr(pc, "is_not_applicable", False)),
+                    "_is_unavailable": is_unavailable,
+                    "_is_not_applicable": is_not_applicable,
                 }
             )
     return tidy_rows
@@ -544,6 +639,8 @@ def export_table_bundle(
     write_errata: bool | None = None,
     url_by_scan: dict[int, str] | None = None,
     item_url: str = "",
+    tidy_rows_full: list[dict[str, Any]] | None = None,
+    _artifact_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export one reconciled census table into Diplomatic CSV, Tidy CSV, Parquet, and optional metadata."""
     dip_dir = out_dir / "csv_diplomatic"
@@ -577,15 +674,16 @@ def export_table_bundle(
             )
 
     # 2. Tidy CSV + Parquet rows (long format with ditto expansion & cell-level verification status)
-    tidy_rows_full = _build_tidy_rows(
-        table=table,
-        report=report,
-        table_id=table_id,
-        source_page_url=source_page_url,
-        errata=errata,
-        url_by_scan=url_by_scan,
-        item_url=item_url,
-    )
+    if tidy_rows_full is None:
+        tidy_rows_full = _build_tidy_rows(
+            table=table,
+            report=report,
+            table_id=table_id,
+            source_page_url=source_page_url,
+            errata=errata,
+            url_by_scan=url_by_scan,
+            item_url=item_url,
+        )
     tidy_rows = _strip_internal_keys(tidy_rows_full)
 
     tidy_path = tidy_dir / f"{table_id}.tidy.csv"
@@ -596,9 +694,17 @@ def export_table_bundle(
 
     # 3. Parquet export (Zstd + explicit schema)
     pq_path = pq_dir / f"{table_id}.parquet"
+    arrow_table: pa.Table | None = None
     if tidy_rows:
         arrow_table = pa.Table.from_pylist(tidy_rows, schema=TIDY_ARROW_SCHEMA)
         pq.write_table(arrow_table, pq_path, compression="zstd")
+    elif pq_path.exists():
+        pq_path.unlink()
+
+    if _artifact_cache is not None:
+        _artifact_cache["tidy_rows_full"] = tidy_rows_full
+        _artifact_cache["tidy_rows_clean"] = tidy_rows
+        _artifact_cache["arrow_table"] = arrow_table
 
     # 4. Errata ledger (when writing standalone bundle)
     should_write_errata = write_manifest if write_errata is None else write_errata
@@ -703,27 +809,38 @@ def _build_geography_entities(
         scan_pages = tbl.get("source_scan_pages") or []
         default_scan = int(scan_pages[0]) if scan_pages else None
         prev_prefix: str | None = None
+        prev_outer_gp: str = ""
 
         for r in tbl.get("rows") or []:
             rtype = str(r.get("row_type") or "data")
             if rtype == "section_header":
                 prev_prefix = None
                 continue
-            raw_label = str(r.get("row_label") or "").strip()
-            tidy_label, prev_prefix = expand_ditto_label(raw_label, prev_prefix)
-            clean_label = _clean_geo_text(tidy_label)
-            if not clean_label:
-                continue
-            if rtype in ("total", "grand_total") and _NON_GEO_LABEL_RE.match(clean_label):
-                continue
-            if _NON_GEO_LABEL_RE.match(clean_label):
-                continue
-
+            raw_gp_items = [str(g).strip() for g in (r.get("group_path") or []) if str(g).strip()]
             gp = [
                 cleaned_g
-                for g in (r.get("group_path") or [])
-                if (cleaned_g := _clean_geo_text(str(g)))
+                for g in raw_gp_items
+                if (cleaned_g := _clean_geo_text(g))
+                and not _is_non_geographic_label(g, g, cleaned_g)
             ]
+            cur_outer_gp = gp[0].lower() if gp else ""
+            if prev_outer_gp and cur_outer_gp and cur_outer_gp != prev_outer_gp:
+                prev_prefix = None
+            if cur_outer_gp:
+                prev_outer_gp = cur_outer_gp
+
+            raw_label = str(r.get("row_label") or "").strip()
+            tidy_label, prev_prefix = expand_ditto_label(raw_label, prev_prefix, row_type=rtype)
+            clean_label = _clean_geo_text(tidy_label)
+            if (
+                (not clean_label or _PROMOTABLE_STUB_LABEL_RE.match(clean_label))
+                and gp
+                and not _UNEXPANDED_DITTO_RE.match(tidy_label)
+            ):
+                clean_label = gp[-1]
+                gp = gp[:-1]
+            if _is_non_geographic_label(raw_label, tidy_label, clean_label):
+                continue
             province = default_province
             division = ""
             collectorate = ""
@@ -756,7 +873,7 @@ def _build_geography_entities(
                 taluka.lower(),
                 clean_label.lower(),
             )
-            row_scan = r.get("source_scan_page") or r.get("scan_page") or default_scan
+            row_scan = _first_not_none(r.get("source_scan_page"), r.get("scan_page"), default_scan)
             row_url = _resolve_scan_url(
                 int(row_scan) if row_scan is not None else None,
                 ia_id,
@@ -847,9 +964,9 @@ def _write_volume_stata_dta(
                 val_num: Any = "c"
             elif r["is_illegible"]:
                 val_num = "b"
-            elif r.get("_is_unavailable"):
+            elif r.get("is_unavailable", r.get("_is_unavailable")):
                 val_num = "d"
-            elif r.get("_is_not_applicable"):
+            elif r.get("is_not_applicable", r.get("_is_not_applicable")):
                 val_num = "e"
             elif r["is_nil"]:
                 val_num = "a"
@@ -875,6 +992,8 @@ def _write_volume_stata_dta(
                     var_map["is_nil"]: int(bool(r["is_nil"])),
                     var_map["is_illegible"]: int(bool(r["is_illegible"])),
                     var_map["is_straddled"]: int(bool(r["is_straddled"])),
+                    var_map["is_unavailable"]: int(bool(r.get("is_unavailable", r.get("_is_unavailable")))),
+                    var_map["is_not_applicable"]: int(bool(r.get("is_not_applicable", r.get("_is_not_applicable")))),
                     var_map["footnote_marker"]: str(r["footnote_marker"]),
                     var_map["verification_status"]: VERIFICATION_STATUS_CODES.get(
                         str(r["verification_status"]), 2
@@ -886,7 +1005,17 @@ def _write_volume_stata_dta(
         df = pd.DataFrame.from_records(records)
     else:
         empty_cols: dict[str, pd.Series] = {}
-        int_cols = {"row_index", "col_index", "row_type", "is_nil", "is_illegible", "is_straddled", "verification_status"}
+        int_cols = {
+            "row_index",
+            "col_index",
+            "row_type",
+            "is_nil",
+            "is_illegible",
+            "is_straddled",
+            "is_unavailable",
+            "is_not_applicable",
+            "verification_status",
+        }
         flt_cols = {"scan_page", "value_numeric"}
         for name in TIDY_FIELDNAMES:
             sname = var_map[name]
@@ -915,6 +1044,8 @@ def _write_volume_stata_dta(
         var_map["is_nil"]: {0: "No", 1: "Yes"},
         var_map["is_illegible"]: {0: "No", 1: "Yes"},
         var_map["is_straddled"]: {0: "No", 1: "Yes"},
+        var_map["is_unavailable"]: {0: "No", 1: "Yes"},
+        var_map["is_not_applicable"]: {0: "No", 1: "Yes"},
     }
     title = str((volume_meta.get("bibliographic") or {}).get("title") or "OpenIndica Census")
     file_label = f"OpenIndica Census: {title}"[:80]
@@ -969,7 +1100,7 @@ def _write_volume_excel(
     errata_rows: list[dict[str, Any]],
     geo_rows: list[dict[str, Any]],
     table_export_items: list[dict[str, Any]],
-    max_table_sheets: int = 200,
+    max_table_sheets: int = 500,
 ) -> Path:
     """Create styled multi-sheet Excel workbook with Overview_QA, Errata_Ledger, Geography_Crosswalk, and tables."""
     wb = openpyxl.Workbook()
@@ -1237,7 +1368,7 @@ def _write_volume_excel(
             for c_idx, col in enumerate(columns):
                 col_idx_val = int(col.get("col_index", c_idx))
                 raw_cell = str(raw_cells[c_idx]) if c_idx < len(raw_cells) else ""
-                tr = tidy_lookup.get((r_idx, col_idx_val)) or tidy_lookup.get((r_idx, c_idx))
+                tr = tidy_lookup.get((r_idx, c_idx)) or tidy_lookup.get((r_idx, col_idx_val))
                 is_int_col = is_integer_count_column(col)
                 pc = parse_census_number(
                     raw_cell,
@@ -1544,7 +1675,8 @@ def _write_volume_sqlite(
                 row_type TEXT, group_path TEXT, row_label_diplomatic TEXT, row_label_tidy TEXT,
                 col_index INTEGER, printed_col_num TEXT, header_path TEXT, raw_text TEXT,
                 value_numeric REAL, currency_unit TEXT, is_nil INTEGER, is_illegible INTEGER,
-                is_straddled INTEGER, footnote_marker TEXT, verification_status TEXT,
+                is_straddled INTEGER, is_unavailable INTEGER, is_not_applicable INTEGER,
+                footnote_marker TEXT, verification_status TEXT,
                 crop_provenance_ref TEXT, source_page_url TEXT
             )
             """
@@ -1571,6 +1703,8 @@ def _write_volume_sqlite(
                         int(bool(r["is_nil"])),
                         int(bool(r["is_illegible"])),
                         int(bool(r["is_straddled"])),
+                        int(bool(r["is_unavailable"])),
+                        int(bool(r["is_not_applicable"])),
                         r["footnote_marker"],
                         r["verification_status"],
                         r["crop_provenance_ref"],
@@ -1752,29 +1886,72 @@ def _write_volume_sqlite(
                 )
                 """
             )
-            pt_rows = [
-                (
-                    r["ia_id"],
-                    int(r["scan_page"]),
-                    r["printed_page"],
-                    int(r["table_block_index"]),
-                    r["bbox_json"],
-                    int(r["row_index"]),
-                    int(r["col_index"]),
-                    r["row_label"],
-                    r["column_header"],
-                    r["value_raw"],
-                    r["value_numeric"],
-                    int(bool(r["is_nil"])),
-                    r["source_page_url"],
-                )
-                for r in ((paddle_bundle or {}).get("table_cell_rows") or [])
-            ]
-            if pt_rows:
-                con.executemany(
-                    "INSERT INTO paddle_tables VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    pt_rows,
-                )
+            ptables_pq = (paddle_bundle or {}).get("tables_parquet")
+            if ptables_pq is not None and Path(ptables_pq).is_file():
+                for batch in pq.ParquetFile(ptables_pq).iter_batches(batch_size=10_000):
+                    cd = batch.to_pydict()
+                    pt_chunk = [
+                        (
+                            ia_v,
+                            int(sp_v),
+                            pp_v,
+                            int(bi_v),
+                            bb_v,
+                            int(ri_v),
+                            int(ci_v),
+                            rl_v,
+                            ch_v,
+                            vr_v,
+                            vn_v,
+                            int(bool(nil_v)),
+                            su_v,
+                        )
+                        for ia_v, sp_v, pp_v, bi_v, bb_v, ri_v, ci_v, rl_v, ch_v, vr_v, vn_v, nil_v, su_v in zip(
+                            cd["ia_id"],
+                            cd["scan_page"],
+                            cd["printed_page"],
+                            cd["table_block_index"],
+                            cd["bbox_json"],
+                            cd["row_index"],
+                            cd["col_index"],
+                            cd["row_label"],
+                            cd["column_header"],
+                            cd["value_raw"],
+                            cd["value_numeric"],
+                            cd["is_nil"],
+                            cd["source_page_url"],
+                            strict=True,
+                        )
+                    ]
+                    if pt_chunk:
+                        con.executemany(
+                            "INSERT INTO paddle_tables VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            pt_chunk,
+                        )
+            elif (paddle_bundle or {}).get("table_cell_rows"):
+                pt_rows = [
+                    (
+                        r["ia_id"],
+                        int(r["scan_page"]),
+                        r["printed_page"],
+                        int(r["table_block_index"]),
+                        r["bbox_json"],
+                        int(r["row_index"]),
+                        int(r["col_index"]),
+                        r["row_label"],
+                        r["column_header"],
+                        r["value_raw"],
+                        r["value_numeric"],
+                        int(bool(r["is_nil"])),
+                        r["source_page_url"],
+                    )
+                    for r in ((paddle_bundle or {}).get("table_cell_rows") or [])
+                ]
+                if pt_rows:
+                    con.executemany(
+                        "INSERT INTO paddle_tables VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        pt_rows,
+                    )
             con.execute(
                 """
                 CREATE TABLE paddle_witness_comparison (
@@ -1789,32 +1966,81 @@ def _write_volume_sqlite(
                 )
                 """
             )
-            pc_rows = [
-                (
-                    r["table_id"],
-                    int(r["scan_page"]),
-                    r["printed_page"],
-                    int(r["row_index"]),
-                    int(r["col_index"]),
-                    r["row_label"],
-                    r["column_header"],
-                    r["primary_raw"],
-                    r["primary_numeric"],
-                    r["paddle_raw"],
-                    r["paddle_numeric"],
-                    r["paddle_matched_row_label"],
-                    float(r["row_match_score"]),
-                    r["comparison_status"],
-                    r["primary_verification_status"],
-                    r["source_page_url"],
-                )
-                for r in ((paddle_bundle or {}).get("comparison_rows") or [])
-            ]
-            if pc_rows:
-                con.executemany(
-                    "INSERT INTO paddle_witness_comparison VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    pc_rows,
-                )
+            pcomp_pq = (paddle_bundle or {}).get("witness_comparison_parquet")
+            if pcomp_pq is not None and Path(pcomp_pq).is_file():
+                for batch in pq.ParquetFile(pcomp_pq).iter_batches(batch_size=10_000):
+                    cd = batch.to_pydict()
+                    pc_chunk = [
+                        (
+                            tid_v,
+                            int(sp_v),
+                            pp_v,
+                            int(ri_v),
+                            int(ci_v),
+                            rl_v,
+                            ch_v,
+                            pr_v,
+                            pn_v,
+                            wr_v,
+                            wn_v,
+                            wl_v,
+                            float(sc_v),
+                            cs_v,
+                            pv_v,
+                            su_v,
+                        )
+                        for tid_v, sp_v, pp_v, ri_v, ci_v, rl_v, ch_v, pr_v, pn_v, wr_v, wn_v, wl_v, sc_v, cs_v, pv_v, su_v in zip(
+                            cd["table_id"],
+                            cd["scan_page"],
+                            cd["printed_page"],
+                            cd["row_index"],
+                            cd["col_index"],
+                            cd["row_label"],
+                            cd["column_header"],
+                            cd["primary_raw"],
+                            cd["primary_numeric"],
+                            cd["paddle_raw"],
+                            cd["paddle_numeric"],
+                            cd["paddle_matched_row_label"],
+                            cd["row_match_score"],
+                            cd["comparison_status"],
+                            cd["primary_verification_status"],
+                            cd["source_page_url"],
+                            strict=True,
+                        )
+                    ]
+                    if pc_chunk:
+                        con.executemany(
+                            "INSERT INTO paddle_witness_comparison VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            pc_chunk,
+                        )
+            elif (paddle_bundle or {}).get("comparison_rows"):
+                pc_rows = [
+                    (
+                        r["table_id"],
+                        int(r["scan_page"]),
+                        r["printed_page"],
+                        int(r["row_index"]),
+                        int(r["col_index"]),
+                        r["row_label"],
+                        r["column_header"],
+                        r["primary_raw"],
+                        r["primary_numeric"],
+                        r["paddle_raw"],
+                        r["paddle_numeric"],
+                        r["paddle_matched_row_label"],
+                        float(r["row_match_score"]),
+                        r["comparison_status"],
+                        r["primary_verification_status"],
+                        r["source_page_url"],
+                    )
+                    for r in ((paddle_bundle or {}).get("comparison_rows") or [])
+                ]
+                if pc_rows:
+                    con.executemany(
+                        "INSERT INTO paddle_witness_comparison VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        pc_rows,
+                    )
             con.execute(
                 "CREATE TABLE paddle_healed_cells ("
                 + ", ".join(
@@ -1964,6 +2190,7 @@ def _ensure_crop_thumbnail(
                     # Trim trailing low-contrast bleed-through / empty bottom margin from yb_px
                     gray_arr = np.asarray(img.convert("L"))
                     x_lo, x_hi = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
+                    dark_mask: Any = None
                     if yb_px > yt_px + 80:
                         bg_val = float(np.percentile(gray_arr[yt_px:yb_px, x_lo:x_hi], 75))
                         ink_thr = max(40.0, bg_val - 50.0)
@@ -1978,18 +2205,48 @@ def _ensure_crop_thumbnail(
                                 break
                         if last_real_y > yt_px + 60:
                             yb_px = min(yb_px, last_real_y + int(h * 0.015))
-                    hdr_box_h = max(int(h * 0.08), min(int(h * 0.14), int((yb_px - yt_px) * 0.14)))
-                    hdr_top = max(0, yt_px - int(h * 0.05))
+                    # Clamp header height tightly so top-of-page data rows do not glue onto mid-page crops
+                    hdr_box_h = max(int(h * 0.05), min(int(h * 0.085), int((yb_px - yt_px) * 0.09)))
+                    if dark_mask is not None:
+                        rule_lo = min(h - 1, yt_px + int(h * 0.03))
+                        rule_hi = min(h, yt_px + int(h * 0.095))
+                        max_rule_thick = max(6, int(h * 0.004))
+                        row_fracs = dark_mask[rule_lo:rule_hi].mean(axis=1)
+                        rule_ys = np.where(row_fracs >= 0.65)[0]
+                        if rule_ys.size > 0:
+                            # Group contiguous rule scanlines and pick lowest thin horizontal rule
+                            runs: list[tuple[int, int]] = []
+                            r_start = int(rule_ys[0])
+                            r_prev = r_start
+                            for ry in rule_ys[1:]:
+                                ry_i = int(ry)
+                                if ry_i <= r_prev + 2:
+                                    r_prev = ry_i
+                                else:
+                                    runs.append((r_start, r_prev))
+                                    r_start = r_prev = ry_i
+                            runs.append((r_start, r_prev))
+                            thin_runs = [
+                                (rs, re_)
+                                for rs, re_ in runs
+                                if (re_ - rs + 1) <= max_rule_thick
+                            ]
+                            if thin_runs:
+                                hdr_box_h = max(
+                                    int(h * 0.035),
+                                    (rule_lo + thin_runs[-1][1] + 3) - yt_px,
+                                )
+                    hdr_top = max(0, yt_px - int(h * 0.035))
                     data_top = min(max(hdr_top + 60, yb_px - 40), yt_px + hdr_box_h)
                     center_y = int(data_top + max(40, yb_px - data_top) * ((r_pos + 0.5) / denom))
                     y1 = max(max(0, data_top - int(h * 0.02)), center_y - band_half)
                     y2 = min(h, center_y + band_half)
                     hdr_strip = img.crop((x1, hdr_top, x2, data_top))
                 else:
-                    center_y = int(h * (0.22 + 0.72 * ((r_pos + 0.5) / denom)))
-                    y1 = max(int(h * 0.16), center_y - band_half)
+                    hdr_h = int(h * 0.16)
+                    center_y = int(h * (0.18 + 0.76 * ((r_pos + 0.5) / denom)))
+                    y1 = max(hdr_h, center_y - band_half)
                     y2 = min(h, center_y + band_half)
-                    hdr_h = int(h * 0.21)
                     hdr_strip = img.crop((x1, 0, x2, hdr_h))
 
                 row_strip = img.crop((x1, y1, x2, max(y1 + 60, y2)))
@@ -2162,9 +2419,9 @@ def _write_indicator_definitions_jsonl(
             )
     for tid, tbl in zip(table_ids, assembled_tables, strict=True):
         scans = [int(p) for p in (tbl.get("source_scan_pages") or [])]
-        sp0 = scans[0] if scans else 0
+        sp0: int | None = scans[0] if scans else None
         surl = _resolve_scan_url(
-            sp0 if sp0 else None,
+            sp0,
             ia_id,
             url_by_scan=url_by_scan,
             item_url=item_url,
@@ -2177,7 +2434,7 @@ def _write_indicator_definitions_jsonl(
                         {
                             "kind": "table_footnote",
                             "ia_id": ia_id,
-                            "scan_page": sp0,
+                            "scan_page": 0 if sp0 is None else sp0,
                             "printed_page": str(tbl.get("printed_page_number") or ""),
                             "page_class": str(tbl.get("page_class") or ""),
                             "table_id": tid,
@@ -2493,8 +2750,16 @@ def export_volume_release(
             raw_errata.extend(dict(e) for e in (rec.get("confirmed_errata") or []))
 
     # Assign table IDs first so geography & per-table exports share identical IDs
-    start_scan = int(ordered_records[0].get("scan_page", 1)) if ordered_records else 1
-    end_scan = int(ordered_records[-1].get("scan_page", start_scan)) if ordered_records else start_scan
+    start_scan = (
+        int(_first_not_none(ordered_records[0].get("scan_page"), 1))
+        if ordered_records
+        else 1
+    )
+    end_scan = (
+        int(_first_not_none(ordered_records[-1].get("scan_page"), start_scan))
+        if ordered_records
+        else start_scan
+    )
     table_ids: list[str] = []
     for idx, tbl in enumerate(assembled_tables, start=1):
         scan_pages = tbl.get("source_scan_pages") or []
@@ -2517,6 +2782,7 @@ def export_volume_release(
     for er in raw_errata:
         norm_er = _normalize_erratum_row(er)
         sp = None if norm_er["scan_page"] == "" else int(norm_er["scan_page"])
+        sp_key = -1 if sp is None else sp
         r_idx_raw = er.get("source_row_index", norm_er["row_index"])
         r_idx = None if r_idx_raw in (None, "") else int(r_idx_raw)
         c_list = _parse_col_indices(norm_er["col_indices"])
@@ -2529,13 +2795,13 @@ def export_volume_release(
             scans_dir=resolved_scans_dir,
             scan_page=sp,
             row_index=r_idx,
-            total_rows=page_row_count_by_scan.get(sp or -1, table_rows_by_scan.get(sp or -1, 40)),
+            total_rows=page_row_count_by_scan.get(sp_key, table_rows_by_scan.get(sp_key, 40)),
             col_index=c_list[0] if c_list else None,
-            n_cols=table_cols_by_scan.get(sp or -1, 0),
+            n_cols=table_cols_by_scan.get(sp_key, 0),
             existing_relpath=norm_er["crop_image_relpath"],
             kind="erratum",
             crop_cache=crop_cache,
-            table_y_bounds=paddle_y_bounds.get(sp or -1),
+            table_y_bounds=paddle_y_bounds.get(sp_key),
         )
         if rel:
             norm_er["crop_image_relpath"] = rel
@@ -2554,6 +2820,10 @@ def export_volume_release(
     table_resources: list[dict[str, Any]] = []
     all_tidy_frames: list[pa.Table] = []
     all_tidy_rows_full: list[dict[str, Any]] = []
+    all_tidy_rows_clean: list[dict[str, Any]] = []
+    expected_dip_names: set[str] = set()
+    expected_tidy_names: set[str] = set()
+    expected_pq_names: set[str] = set()
     table_export_items: list[dict[str, Any]] = []
     unresolved_failures: list[dict[str, Any]] = []
     illegible_items: list[dict[str, Any]] = []
@@ -2585,6 +2855,7 @@ def export_volume_release(
         src_url = _resolve_scan_url(p_first, ia_id, url_by_scan=url_by_scan, item_url=item_url)
         rep = reconciler(tbl)
 
+        artifact_cache: dict[str, Any] = {}
         exp = export_table_bundle(
             table=tbl,
             report=rep,
@@ -2597,19 +2868,18 @@ def export_volume_release(
             write_errata=False,
             url_by_scan=url_by_scan,
             item_url=item_url,
+            _artifact_cache=artifact_cache,
         )
-        tidy_rows_full = _build_tidy_rows(
-            table=tbl,
-            report=rep,
-            table_id=tid,
-            source_page_url=src_url,
-            errata=normalized_errata,
-            url_by_scan=url_by_scan,
-            item_url=item_url,
-        )
-        all_tidy_rows_full.extend(tidy_rows_full)
+        expected_dip_names.add(f"{tid}.csv")
+        expected_tidy_names.add(f"{tid}.tidy.csv")
         if exp["parquet"]:
-            all_tidy_frames.append(pq.read_table(exp["parquet"]))
+            expected_pq_names.add(f"{tid}.parquet")
+
+        tidy_rows_full = artifact_cache["tidy_rows_full"]
+        all_tidy_rows_full.extend(tidy_rows_full)
+        all_tidy_rows_clean.extend(artifact_cache["tidy_rows_clean"])
+        if artifact_cache.get("arrow_table") is not None:
+            all_tidy_frames.append(artifact_cache["arrow_table"])
 
         passed = int(rep.passed)
         failed = int(rep.failed)
@@ -2674,26 +2944,64 @@ def export_volume_release(
 
         rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(tbl.get("rows") or [])}
         tbl_cols = tbl.get("columns") or []
+        page_local_col_info: dict[int, tuple[int, int]] = {}
+        for _slot_half, grp_c_idxs in group_columns_by_page_half(tbl_cols):
+            half_ncols = max(
+                len(grp_c_idxs),
+                max(
+                    (int(tbl_cols[g].get("source_col_index", pos)) + 1 for pos, g in enumerate(grp_c_idxs)),
+                    default=1,
+                ),
+            )
+            for pos, g_ci in enumerate(grp_c_idxs):
+                page_local_col_info[g_ci] = (
+                    int(tbl_cols[g_ci].get("source_col_index", pos)),
+                    half_ncols,
+                )
+
         for chk in rep.checks:
             if chk.status != "fail":
                 continue
             r_obj = rows_by_idx.get(chk.row_index) if chk.row_index is not None else None
-            all_recto = bool(chk.col_indices) and all(
-                0 <= ci < len(tbl_cols) and tbl_cols[ci].get("spread_half") == "recto"
-                for ci in chk.col_indices
+            valid_chk_cols = [ci for ci in (chk.col_indices or []) if 0 <= ci < len(tbl_cols)]
+            anchor_ci: int | None = valid_chk_cols[0] if valid_chk_cols else (
+                chk.col_indices[0] if chk.col_indices else None
             )
-            if all_recto and (r_obj or {}).get("recto_source_scan_page") is not None:
-                r_sp = int(r_obj["recto_source_scan_page"])  # type: ignore[index]
-                crop_ri = (
-                    int(r_obj["recto_source_row_index"])  # type: ignore[index]
-                    if r_obj and r_obj.get("recto_source_row_index") is not None
-                    else chk.row_index
-                )
-            else:
-                r_sp = int((r_obj or {}).get("source_scan_page") or p_first)
+            r_sp = p_first
+            crop_ri = chk.row_index
+            if r_obj is not None and valid_chk_cols:
+                resolved_pairs = [
+                    (
+                        ci,
+                        *resolve_cell_provenance(
+                            r_obj,
+                            tbl_cols[ci] if tbl_cols[ci].get("col_index") == ci else {**tbl_cols[ci], "col_index": ci},
+                            scan_pages,
+                            fallback_to_row_scan=False,
+                        ),
+                    )
+                    for ci in valid_chk_cols
+                ]
+                non_null = [(ci, sp_v, ri_v) for ci, sp_v, ri_v in resolved_pairs if sp_v is not None]
+                if not non_null:
+                    ci0 = valid_chk_cols[0]
+                    sp0_fb, ri0_fb = resolve_cell_provenance(
+                        r_obj,
+                        tbl_cols[ci0] if tbl_cols[ci0].get("col_index") == ci0 else {**tbl_cols[ci0], "col_index": ci0},
+                        scan_pages,
+                        fallback_to_row_scan=True,
+                    )
+                    if sp0_fb is not None:
+                        non_null = [(ci0, sp0_fb, ri0_fb)]
+                if non_null:
+                    anchor_ci, cand_sp, cand_ri = non_null[0]
+                    r_sp = int(cand_sp)
+                    crop_ri = chk.row_index if cand_ri is None else int(cand_ri)
+            elif r_obj is not None:
+                r_sp = int(_first_not_none(r_obj.get("source_scan_page"), p_first))
                 crop_ri = (
                     int(r_obj["source_row_index"])
-                    if r_obj and r_obj.get("source_row_index") is not None
+                    if r_obj.get("source_row_index") is not None
                     else chk.row_index
                 )
             chk_col_hdr = (
@@ -2703,7 +3011,7 @@ def export_volume_release(
             )
             if (
                 str(r_sp),
-                str(chk.row_index or ""),
+                "" if chk.row_index is None else str(chk.row_index),
                 str(chk.rule),
                 tuple(int(c) for c in (chk.col_indices or [])),
             ) in errata_sig_set:
@@ -2712,20 +3020,14 @@ def export_volume_release(
                 str(r_sp),
                 chk.row_label.strip().lower(),
                 chk_col_hdr.strip().lower(),
-                str(chk.printed or ""),
+                "" if chk.printed is None else str(chk.printed),
             ) in errata_label_set:
                 continue
-            verso_col_cnt = sum(1 for c in tbl_cols if c.get("spread_half") != "recto")
-            recto_col_cnt = len(tbl_cols) - verso_col_cnt
-            raw_fail_ci = chk.col_indices[0] if chk.col_indices else None
-            if all_recto and recto_col_cnt > 0 and raw_fail_ci is not None:
-                local_fail_ci: int | None = max(0, raw_fail_ci - verso_col_cnt)
-                local_fail_ncols = recto_col_cnt
-            elif recto_col_cnt > 0 and raw_fail_ci is not None and raw_fail_ci < verso_col_cnt:
-                local_fail_ci = int(tbl_cols[raw_fail_ci].get("source_col_index", raw_fail_ci))
-                local_fail_ncols = max(1, verso_col_cnt)
+            if anchor_ci is not None and anchor_ci in page_local_col_info:
+                local_fail_ci: int | None = page_local_col_info[anchor_ci][0]
+                local_fail_ncols = page_local_col_info[anchor_ci][1]
             else:
-                local_fail_ci = raw_fail_ci
+                local_fail_ci = anchor_ci
                 local_fail_ncols = rep.n_columns
             crop_rel, _ = _ensure_crop_thumbnail(
                 out_dir=out_dir,
@@ -2759,33 +3061,30 @@ def export_volume_release(
 
         for r_idx, c_idx, raw_ill in rep.illegible_cells:
             r_obj = rows_by_idx.get(r_idx)
-            is_recto_ill = (
-                0 <= c_idx < len(tbl_cols)
-                and tbl_cols[c_idx].get("spread_half") == "recto"
-                and (r_obj or {}).get("recto_source_scan_page") is not None
-            )
-            if is_recto_ill and r_obj is not None:
-                r_sp = int(r_obj["recto_source_scan_page"])
-                crop_ri = (
-                    int(r_obj["recto_source_row_index"])
-                    if r_obj.get("recto_source_row_index") is not None
-                    else r_idx
+            r_sp = p_first
+            crop_ri = r_idx
+            if r_obj is not None and 0 <= c_idx < len(tbl_cols):
+                col_ill = tbl_cols[c_idx]
+                col_ill_idx = col_ill if col_ill.get("col_index") == c_idx else {**col_ill, "col_index": c_idx}
+                cand_sp, cand_ri = resolve_cell_provenance(
+                    r_obj,
+                    col_ill_idx,
+                    scan_pages,
+                    fallback_to_row_scan=True,
                 )
-            else:
-                r_sp = int((r_obj or {}).get("source_scan_page") or p_first)
+                if cand_sp is not None:
+                    r_sp = int(cand_sp)
+                if cand_ri is not None:
+                    crop_ri = int(cand_ri)
+            elif r_obj is not None:
+                r_sp = int(_first_not_none(r_obj.get("source_scan_page"), p_first))
                 crop_ri = (
                     int(r_obj["source_row_index"])
-                    if r_obj and r_obj.get("source_row_index") is not None
+                    if r_obj.get("source_row_index") is not None
                     else r_idx
                 )
-            verso_col_cnt_ill = sum(1 for c in tbl_cols if c.get("spread_half") != "recto")
-            recto_col_cnt_ill = len(tbl_cols) - verso_col_cnt_ill
-            if is_recto_ill and recto_col_cnt_ill > 0:
-                local_ill_ci = max(0, c_idx - verso_col_cnt_ill)
-                local_ill_ncols = recto_col_cnt_ill
-            elif recto_col_cnt_ill > 0 and c_idx < verso_col_cnt_ill:
-                local_ill_ci = int(tbl_cols[c_idx].get("source_col_index", c_idx))
-                local_ill_ncols = max(1, verso_col_cnt_ill)
+            if c_idx in page_local_col_info:
+                local_ill_ci, local_ill_ncols = page_local_col_info[c_idx]
             else:
                 local_ill_ci = c_idx
                 local_ill_ncols = rep.n_columns
@@ -2816,9 +3115,47 @@ def export_volume_release(
                 }
             )
 
+    # Purge stale per-table CSV/Parquet files and unreferenced crops from earlier exports
+    for sub_name, allowed_names in (
+        ("csv_diplomatic", expected_dip_names),
+        ("csv_tidy", expected_tidy_names),
+        ("parquet", expected_pq_names),
+    ):
+        sub_dir = out_dir / sub_name
+        if sub_dir.is_dir():
+            for p_cand in sub_dir.iterdir():
+                if p_cand.is_file() and p_cand.name not in allowed_names:
+                    p_cand.unlink()
+
+    referenced_crops: set[str] = set()
+    for er_item in normalized_errata:
+        cref = str(er_item.get("crop_image_relpath") or "").strip().lstrip("./")
+        if cref:
+            referenced_crops.add(cref)
+    for f_item in unresolved_failures:
+        cref = str(f_item.get("crop_relpath") or "").strip().lstrip("./")
+        if cref:
+            referenced_crops.add(cref)
+    for il_item in illegible_items:
+        cref = str(il_item.get("crop_relpath") or "").strip().lstrip("./")
+        if cref:
+            referenced_crops.add(cref)
+    for tr_item in all_tidy_rows_full:
+        cref = str(tr_item.get("crop_provenance_ref") or "").strip().lstrip("./")
+        if cref.startswith("crops/"):
+            referenced_crops.add(cref)
+
+    crops_root = out_dir / "crops"
+    if crops_root.is_dir():
+        for p_crop in list(crops_root.rglob("*")):
+            if p_crop.is_file():
+                rel_crop = p_crop.relative_to(out_dir).as_posix()
+                if rel_crop not in referenced_crops:
+                    p_crop.unlink()
+
     # Combined Zstd Parquet
     vol_pq = out_dir / "volume_tidy.parquet"
-    tidy_rows_clean = _strip_internal_keys(all_tidy_rows_full)
+    tidy_rows_clean = all_tidy_rows_clean
     if all_tidy_frames:
         combined = pa.concat_tables(all_tidy_frames, promote_options="default")
     else:

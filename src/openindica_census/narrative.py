@@ -61,6 +61,12 @@ def _render_markdown_table(table: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _scan_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    return int(val)
+
+
 def _build_source_url_map(
     ordered_records: list[dict[str, Any]],
     ia_id: str,
@@ -68,7 +74,7 @@ def _build_source_url_map(
 ) -> dict[int, str]:
     url_map: dict[int, str] = {}
     for rec in ordered_records:
-        sp = int(rec.get("scan_page", 0))
+        sp = _scan_int(rec.get("scan_page"), 0)
         u = str(
             rec.get("source_page_url")
             or (rec.get("image_provenance") or {}).get("source_page_url")
@@ -153,7 +159,7 @@ def build_volume_narrative_md(
     src = meta["source"]
     rights = meta["rights"]
 
-    ordered = sorted(ordered_records, key=lambda r: int(r.get("scan_page", 0)))
+    ordered = sorted(ordered_records, key=lambda r: _scan_int(r.get("scan_page"), 0))
     item_url = str(src.get("item_url") or "")
     url_map = _build_source_url_map(ordered, ia_id, item_url)
     scan_to_manifest = _build_scan_to_manifest_map(tables_manifest)
@@ -188,7 +194,7 @@ def build_volume_narrative_md(
         parts.extend(["", "---", ""])
 
     for rec in ordered:
-        scan_page = int(rec.get("scan_page", 0))
+        scan_page = _scan_int(rec.get("scan_page"), 0)
         ext = rec.get("extraction")
         if not isinstance(ext, dict) or ("page_class" not in ext and "columns" not in ext):
             ext = rec
@@ -201,7 +207,7 @@ def build_volume_narrative_md(
         prose_text = str(ext.get("prose_text") or rec.get("prose_text") or "").strip()
         footnotes = list(ext.get("footnotes") or rec.get("footnotes") or [])
         margin_notes = ext.get("margin_notes") or rec.get("margin_notes") or []
-        source_url = rec.get("source_page_url") or f"https://archive.org/details/{ia_id}/page/n{scan_page}"
+        source_url = _lookup_scan_url(scan_page, ia_id, url_map, item_url)
         anchor, scan_link = _format_scan_anchor_and_link(
             ia_id=ia_id,
             scan_page=scan_page,
@@ -394,7 +400,7 @@ def build_volume_full_md(
     src = meta["source"]
     rights = meta["rights"]
 
-    ordered = sorted(ordered_records, key=lambda r: int(r.get("scan_page", 0)))
+    ordered = sorted(ordered_records, key=lambda r: _scan_int(r.get("scan_page"), 0))
     item_url = str(src.get("item_url") or "")
     url_map = _build_source_url_map(ordered, ia_id, item_url)
     scan_to_manifest = _build_scan_to_manifest_map(tables_manifest)
@@ -426,7 +432,7 @@ def build_volume_full_md(
         parts.extend(["", "---", ""])
 
     for rec in ordered:
-        scan_page = int(rec.get("scan_page", 0))
+        scan_page = _scan_int(rec.get("scan_page"), 0)
         ext = rec.get("extraction")
         if not isinstance(ext, dict) or ("page_class" not in ext and "columns" not in ext):
             ext = rec
@@ -439,7 +445,7 @@ def build_volume_full_md(
         prose_text = str(ext.get("prose_text") or rec.get("prose_text") or "").strip()
         footnotes = list(ext.get("footnotes") or rec.get("footnotes") or [])
         margin_notes = ext.get("margin_notes") or rec.get("margin_notes") or []
-        source_url = rec.get("source_page_url") or f"https://archive.org/details/{ia_id}/page/n{scan_page}"
+        source_url = _lookup_scan_url(scan_page, ia_id, url_map, item_url)
         anchor, scan_link = _format_scan_anchor_and_link(
             ia_id=ia_id,
             scan_page=scan_page,
@@ -654,7 +660,7 @@ def build_volume_reader_html(
     rights = meta["rights"]
     esc = html_lib.escape
 
-    ordered = sorted(ordered_records, key=lambda r: int(r.get("scan_page", 0)))
+    ordered = sorted(ordered_records, key=lambda r: _scan_int(r.get("scan_page"), 0))
     item_url = str(src.get("item_url") or "")
     url_map = _build_source_url_map(ordered, ia_id, item_url)
     scan_to_manifest = _build_scan_to_manifest_map(tables_manifest)
@@ -675,7 +681,7 @@ def build_volume_reader_html(
 
     sections: list[str] = []
     for rec in ordered:
-        scan_page = int(rec.get("scan_page", 0))
+        scan_page = _scan_int(rec.get("scan_page"), 0)
         ext = rec.get("extraction")
         if not isinstance(ext, dict) or ("page_class" not in ext and "columns" not in ext):
             ext = rec
@@ -687,7 +693,7 @@ def build_volume_reader_html(
         table_title = str(ext.get("table_title") or "").strip()
         prose_text = str(ext.get("prose_text") or rec.get("prose_text") or "").strip()
         footnotes = [str(f).strip() for f in (ext.get("footnotes") or rec.get("footnotes") or []) if str(f).strip()]
-        source_url = str(rec.get("source_page_url") or f"https://archive.org/details/{ia_id}/page/n{scan_page}")
+        source_url = _lookup_scan_url(scan_page, ia_id, url_map, item_url)
         pp_lbl = f"p. {printed_page}" if printed_page else f"n{scan_page:04d}"
 
         def _prose_html(text: str) -> str:

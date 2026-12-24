@@ -54,8 +54,8 @@ TIDY_SCHEMA_FIELDS: list[dict[str, Any]] = [
         "name": "scan_page",
         "type": "integer",
         "title": "Scan Page Number",
-        "description": "1-based Internet Archive BookReader scan sequence index (n<N>).",
-        "constraints": {"minimum": 1},
+        "description": "0- or 1-based archival scan sequence index (n<N>).",
+        "constraints": {"minimum": 0},
         "x-unit": "page_index",
         "x-universe": "All digitized archival page images",
     },
@@ -162,7 +162,7 @@ TIDY_SCHEMA_FIELDS: list[dict[str, Any]] = [
         "name": "is_nil",
         "type": "boolean",
         "title": "Nil / Dotted Leader Flag",
-        "description": "True if the printed cell represents an archival nil/zero leader ('..', '......', '—', 'nil', or structural blank).",
+        "description": "True if the printed cell carries an explicit archival nil/zero leader ('..', '......', '—', 'Nil').",
         "constraints": {"required": True},
         "x-unit": "boolean",
         "x-universe": "All table cells",
@@ -184,6 +184,24 @@ TIDY_SCHEMA_FIELDS: list[dict[str, Any]] = [
         "constraints": {"required": True},
         "x-unit": "boolean",
         "x-universe": "Cells in unsexed or straddled sub-blocks",
+    },
+    {
+        "name": "is_unavailable",
+        "type": "boolean",
+        "title": "Unavailable Data Flag",
+        "description": "True if the printed cell explicitly indicates unavailable data ('N.A.', 'Not available', 'Not obtainable').",
+        "constraints": {"required": True},
+        "x-unit": "boolean",
+        "x-universe": "All table cells",
+    },
+    {
+        "name": "is_not_applicable",
+        "type": "boolean",
+        "title": "Not Applicable Flag",
+        "description": "True if the printed cell indicates an inapplicable quantity ('N.App.', 'Not applicable', 'X', '∞').",
+        "constraints": {"required": True},
+        "x-unit": "boolean",
+        "x-universe": "All table cells",
     },
     {
         "name": "footnote_marker",
@@ -447,11 +465,14 @@ def write_pages_jsonl(
 ) -> Path:
     """Layers 2-4: Write canonical page-level ``pages.jsonl`` across ALL page classes."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    ordered = sorted(page_records, key=lambda r: int(r.get("scan_page", 0)))
+    ordered = sorted(
+        page_records,
+        key=lambda r: 0 if r.get("scan_page") in (None, "") else int(r["scan_page"]),
+    )
     lines: list[str] = []
 
     for rec in ordered:
-        scan_page = int(rec.get("scan_page", 0))
+        scan_page = 0 if rec.get("scan_page") in (None, "") else int(rec["scan_page"])
         ext_raw = rec.get("extraction")
         # Support both legacy records (extraction == table dict) and layered records
         if isinstance(ext_raw, dict) and (
@@ -575,83 +596,6 @@ def write_pages_jsonl(
 
     out_path = out_dir / "pages.jsonl"
     out_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    return out_path
-
-
-def write_paddle_ocr_jsonl(
-    out_dir: Path,
-    page_records: list[dict[str, Any]],
-    ia_id: str,
-    paddle_dir: Path | None = None,
-) -> Path | None:
-    """Emit independent per-page ``paddle_ocr.jsonl`` witness from Stage 1 Paddle sidecars."""
-    ordered = sorted(page_records, key=lambda r: int(r.get("scan_page", 0)))
-    lines: list[str] = []
-
-    for rec in ordered:
-        scan_page = int(rec.get("scan_page", 0))
-        sidecar: Path | None = None
-        if paddle_dir is not None:
-            cand = paddle_dir / f"n{scan_page:04d}.paddle.json"
-            if cand.is_file():
-                sidecar = cand
-        if sidecar is None and rec.get("paddle_sidecar_path"):
-            cand2 = Path(str(rec["paddle_sidecar_path"]))
-            if cand2.is_file():
-                sidecar = cand2
-        if sidecar is None:
-            continue
-
-        try:
-            pdata = json.loads(sidecar.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(pdata, dict):
-            continue
-
-        ext = rec.get("extraction") if isinstance(rec.get("extraction"), dict) else {}
-        printed_page = str(
-            ext.get("printed_page_number")
-            or rec.get("printed_page")
-            or (rec.get("image_provenance") or {}).get("printed_page")
-            or ""
-        )
-        source_url = str(
-            rec.get("source_page_url")
-            or (rec.get("image_provenance") or {}).get("source_page_url")
-            or f"https://archive.org/details/{ia_id}/page/n{scan_page}"
-        )
-        img_sha = str(
-            (rec.get("image_provenance") or {}).get("image_sha256")
-            or rec.get("image_sha256")
-            or ""
-        )
-        blocks = list(pdata.get("blocks") or [])
-        table_blocks = list(
-            pdata.get("table_blocks")
-            or [b for b in blocks if isinstance(b, dict) and b.get("block_label") == "table"]
-        )
-        entry = {
-            "schema_version": "openindica-census-paddle-v1",
-            "ia_id": ia_id,
-            "scan_page": scan_page,
-            "printed_page": printed_page,
-            "source_page_url": source_url,
-            "image_sha256": img_sha,
-            "model": str(pdata.get("model") or "PaddleOCR-VL-1.8"),
-            "image_size": pdata.get("image_size"),
-            "latency_s": float(pdata.get("latency_s") or 0.0),
-            "table_blocks_count": len(table_blocks),
-            "markdown_text": str(pdata.get("markdown_text") or ""),
-            "blocks": blocks,
-        }
-        lines.append(json.dumps(entry, ensure_ascii=False))
-
-    if not lines:
-        return None
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "paddle_ocr.jsonl"
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path
 
 

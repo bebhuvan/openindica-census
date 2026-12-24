@@ -98,6 +98,106 @@ class SimpleHTMLTableParser(HTMLParser):
         return grid
 
 
+def _classify_html_cell(raw: str) -> str:
+    """Classify an HTML table data cell as `'num'`, `'lbl'`, or `'empty'`."""
+    s = raw.strip()
+    if not s:
+        return "empty"
+    low = s.lower().strip(".")
+    if low in {"-", "--", "—", "..", "...", "nil", "n.a", "na"}:
+        return "num"
+    if low in {"t", "r", "u", "total", "rural", "urban"}:
+        return "lbl"
+    # Pure small serial integers ("1", "2.") in a narrow column are stub serials, whereas multi-digit
+    # numbers or numbers without alphabetic words are data cells.
+    has_word = bool(re.search(r"[A-Za-z]{2,}", s))
+    digits = sum(ch.isdigit() for ch in s)
+    if has_word:
+        return "lbl"
+    if digits > 0:
+        return "num"
+    return "lbl"
+
+
+def _choose_label_split(
+    header_rows: list[list[str]],
+    data_rows: list[list[str]],
+    max_w: int,
+    expected_cols: int,
+) -> tuple[int, int]:
+    """Return `(left_label_cols, right_label_cols)` detecting right-hand stubs (e.g. 1971 recto)."""
+    if max_w <= 1:
+        return 0, 0
+
+    col_num_scores: list[float] = []
+    col_lbl_scores: list[float] = []
+    stub_hdr_re = re.compile(
+        r"\b(state|district|tehsil|taluk|town|village|unit|name|t/r/u|rural|urban|sl\.?|serial)\b",
+        re.IGNORECASE,
+    )
+    for ci in range(max_w):
+        n_num = 0
+        n_lbl = 0
+        for r in data_rows:
+            kind = _classify_html_cell(r[ci])
+            if kind == "num":
+                n_num += 1
+            elif kind == "lbl":
+                n_lbl += 1
+        tot = max(1, n_num + n_lbl)
+        num_ratio = n_num / tot
+        lbl_ratio = n_lbl / tot
+        hdr_txt = " ".join(hr[ci] for hr in header_rows if hr[ci].strip())
+        if stub_hdr_re.search(hdr_txt) and num_ratio < 0.5:
+            lbl_ratio += 0.35
+        col_num_scores.append(num_ratio)
+        col_lbl_scores.append(lbl_ratio)
+
+    if expected_cols > 0:
+        k = max(0, max_w - expected_cols)
+        if k > 3:
+            k = 1
+        if max_w <= k:
+            return 0, 0
+        if k == 0:
+            return 0, 0
+        best_split = (k, 0)
+        best_val = -1e9
+        for lk in range(k + 1):
+            rk = k - lk
+            stripped_idxs = list(range(lk)) + list(range(max_w - rk, max_w))
+            kept_idxs = list(range(lk, max_w - rk))
+            # Small tie-breaker (+0.05 * lk) keeps traditional left stubs when ambiguous
+            val = (
+                sum(col_lbl_scores[i] for i in stripped_idxs)
+                + sum(col_num_scores[i] for i in kept_idxs)
+                + 0.05 * lk
+            )
+            if val > best_val:
+                best_val = val
+                best_split = (lk, rk)
+        return best_split
+
+    # expected_cols == 0: default is 1 label column; check if right side is clearly the stub (1 or 2 cols)
+    candidates = [(1, 0), (0, 1)]
+    if max_w >= 4 and col_lbl_scores[-1] >= 0.75 and col_lbl_scores[-2] >= 0.75 and col_num_scores[0] >= 0.75:
+        candidates.append((0, 2))
+    best_split = (1, 0)
+    best_val = -1e9
+    for lk, rk in candidates:
+        stripped_idxs = list(range(lk)) + list(range(max_w - rk, max_w))
+        kept_idxs = list(range(lk, max_w - rk))
+        val = (
+            sum(col_lbl_scores[i] / max(1, len(stripped_idxs)) for i in stripped_idxs)
+            + sum(col_num_scores[i] / max(1, len(kept_idxs)) for i in kept_idxs)
+            + (0.05 if lk > 0 else 0.0)
+        )
+        if val > best_val:
+            best_val = val
+            best_split = (lk, rk)
+    return best_split
+
+
 def html_table_to_schema(
     html: str,
     expected_cols: int = 0,
@@ -112,13 +212,37 @@ def html_table_to_schema(
     max_w = max(len(r) for r in grid)
     norm_grid = [r + [""] * (max_w - len(r)) for r in grid]
 
-    # Heuristic: first row with >= 2 numeric-looking cells starts data
+    def _is_col_number_header_row(row_cells: list[str]) -> bool:
+        nums: list[int] = []
+        for raw_c in row_cells:
+            s = raw_c.strip().strip(":;.,()[]")
+            if not s:
+                continue
+            if s in ("I", "l", "|"):
+                s = "1"
+            if re.fullmatch(r"\d{1,2}", s):
+                nums.append(int(s))
+            else:
+                return False
+        if len(nums) < 2:
+            return False
+        # Printed column-number strips run sequentially (e.g. 1..10 or 9..17 followed by right-stub 2, 1)
+        unit_step_pairs = sum(
+            1 for k_i in range(len(nums) - 1) if 1 <= abs(nums[k_i + 1] - nums[k_i]) <= 2
+        )
+        return max(nums) <= max(64, max_w + 16) and unit_step_pairs >= max(1, int(0.65 * (len(nums) - 1)))
+
+    # Heuristic: first row with >= 2 data-number cells (excluding sequential col-number strips) starts data
     data_start = 0
     for i, r in enumerate(norm_grid):
+        if _is_col_number_header_row(r):
+            continue
         num_like = sum(
             1
             for c in r
-            if re.search(r"\d", c) and not re.fullmatch(r"\(?\d{1,2}\)?\.?", c.strip())
+            if re.search(r"\d", c)
+            and not re.fullmatch(r"\(\d{1,2}\)\.?", c.strip())
+            and not re.search(r"[A-Za-z]{2,}", c)
         )
         if num_like >= (1 if expected_cols <= 2 else 2):
             data_start = i
@@ -127,18 +251,15 @@ def html_table_to_schema(
     header_rows = norm_grid[:data_start]
     data_rows = norm_grid[data_start:]
 
-    label_cols = max(0, max_w - expected_cols) if expected_cols > 0 else 1
-    if label_cols > 2:
-        label_cols = 1
-    if max_w <= label_cols:
-        label_cols = 0
+    left_k, right_k = _choose_label_split(header_rows, data_rows, max_w, expected_cols)
+    data_end_col = max_w - right_k
 
     columns: list[dict[str, Any]] = []
-    for ci in range(label_cols, max_w):
+    for out_ci, ci in enumerate(range(left_k, data_end_col)):
         hp = [hr[ci] for hr in header_rows if hr[ci].strip()]
         columns.append(
             {
-                "col_index": ci - label_cols,
+                "col_index": out_ci,
                 "printed_col_num": "",
                 "header_path": hp or [f"col_{ci}"],
             }
@@ -146,8 +267,11 @@ def html_table_to_schema(
 
     rows: list[dict[str, Any]] = []
     for ri, r in enumerate(data_rows):
-        lbl = " ".join(x for x in r[:label_cols] if x.strip()).strip()
-        cells = r[label_cols:]
+        lbl_parts = [x for x in r[:left_k] if x.strip()]
+        if right_k > 0:
+            lbl_parts.extend(x for x in r[data_end_col:] if x.strip())
+        lbl = " ".join(lbl_parts).strip()
+        cells = r[left_k:data_end_col]
         low = lbl.lower()
         if "grand total" in low:
             rtype = "grand_total"
@@ -218,11 +342,12 @@ def paddle_sidecar_path(sidecar_dir: Path, scan_page: int) -> Path:
 
 
 def save_paddle_sidecar(result: PaddlePageResult, sidecar_path: Path) -> Path:
-    """Save a PaddlePageResult as a formatted JSON sidecar file."""
-    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+    """Save a PaddlePageResult atomically as a formatted JSON sidecar file."""
+    from openindica_census.ia_client import atomic_write_text
+
     payload = result.to_dict()
     payload["from_cache"] = False
-    sidecar_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(sidecar_path, json.dumps(payload, indent=2, ensure_ascii=False))
     return sidecar_path
 
 
@@ -489,8 +614,8 @@ class PaddleOCRClient:
         api_key: str | None = None,
         model: str = "PaddleOCR-VL-1.8",
         timeout: float = 60.0,
-        max_retries: int = 4,
-        base_delay: float = 1.5,
+        max_retries: int = 6,
+        base_delay: float = 2.5,
         poll_interval_s: float = 1.5,
         poll_timeout_s: float = 135.0,
     ) -> None:
@@ -518,11 +643,14 @@ class PaddleOCRClient:
         self._dl_client.close()
 
     def _sleep_backoff(self, attempt: int, retry_after: str | None = None) -> None:
-        delay = min(30.0, self.base_delay * (2**attempt))
         if retry_after:
             with contextlib.suppress(ValueError):
-                delay = max(delay, min(60.0, float(retry_after.strip())))
-        jitter = random.uniform(0.0, 0.4 * (2**attempt))
+                ra_val = float(retry_after.strip())
+                if ra_val > 0:
+                    time.sleep(min(90.0, ra_val))
+                    return
+        delay = min(32.0, self.base_delay * (2**attempt))
+        jitter = random.uniform(0.2, min(3.0, 0.25 * delay))
         time.sleep(delay + jitter)
 
     def _request_with_retry(self, method: str, url: str, **kwargs: Any) -> httpx.Response:

@@ -21,11 +21,13 @@ Stage 2 (`assemble_volume`):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,15 @@ import httpx
 
 from openindica_census import __version__
 from openindica_census.export import export_volume_release
-from openindica_census.ia_client import IAClient, PageScan
+from openindica_census.ia_client import (
+    IAClient,
+    PageScan,
+    atomic_write_text,
+    is_valid_image_file,
+    orient_sidecar_path,
+    read_canonical_scan_rotation,
+    validate_ia_scan_page_bounds,
+)
 from openindica_census.llm_clients import (
     ExtractionResult,
     GeminiFlashClient,
@@ -74,10 +84,12 @@ from openindica_census.reconcile import (
 from openindica_census.stitch import (
     _first_printed_col_num,
     _last_printed_col_num,
+    can_continue_vertically,
     can_pair_facing_spread,
     detect_spread_mismatch_or_merged_rows,
     merge_band_tables,
     normalize_row_label,
+    resolve_cell_provenance,
     stitch_facing_spread,
     stitch_vertical_continuations,
 )
@@ -97,6 +109,25 @@ _NON_TABLE_CLASSES = frozenset(
 _PADDLE_SEM = threading.Semaphore(2)
 _GENERIC_ROW_LABELS = frozenset({"", "total", "subtotal", "grand total", "males", "females"})
 logger = logging.getLogger(__name__)
+
+_ORIG_PADDLE_CLIENT_CLS = PaddleOCRClient
+_ORIG_GEMINI_FLASH_CLS = GeminiFlashClient
+_ORIG_GEMINI_HELIUM_CLS = GeminiHeliumClient
+_ORIG_GEMINI_HYDROGEN_CLS = GeminiHydrogenClient
+_ORIG_QWEN_FLASH_CLS = QwenFlashClient
+_ORIG_QWEN_MAX_CLS = QwenMaxClient
+
+
+def _atomic_write_json(dest: Path, payload: Any) -> None:
+    """Serialize `payload` as formatted UTF-8 JSON and atomically replace `dest`."""
+    atomic_write_text(dest, json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _pick_scan_page(val: Any, fallback: Any) -> Any:
+    """Return `int(val)` when `val is not None` (preserving 0-based leaf `0`), else `fallback`."""
+    if val is None or val == "":
+        return fallback
+    return int(val)
 
 
 def _sha256_file(path: Path) -> str:
@@ -181,7 +212,7 @@ def _detect_confirmed_print_errors(
         )
         if sig in q_fail_sigs:
             r_obj = rows_by_idx.get(c.row_index) if c.row_index is not None else None
-            row_sp = (r_obj or {}).get("source_scan_page") or scan_page
+            row_sp = _pick_scan_page((r_obj or {}).get("source_scan_page"), scan_page)
             row_pp = str((r_obj or {}).get("printed_page") or printed_page)
             col_hdr = _format_erratum_col_header(cols, c.col_indices)
             full_label = _format_erratum_row_label(r_obj, c.row_label)
@@ -284,11 +315,14 @@ def _save_raw_payload(
     tag: str,
     res: ExtractionResult,
     prompt_info: dict[str, Any],
+    *,
+    overwrite: bool = False,
+    crop_spec: dict[str, Any] | None = None,
 ) -> Path:
     raw_dir.mkdir(parents=True, exist_ok=True)
     path = raw_dir / f"n{scan_page:04d}.{tag}.raw.json"
-    if not path.exists():
-        payload = {
+    if overwrite or not path.exists():
+        payload: dict[str, Any] = {
             "model": res.model,
             "endpoint": res.endpoint,
             "params": res.params,
@@ -307,7 +341,9 @@ def _save_raw_payload(
             "content": res.content,
             "raw_response": res.raw_response,
         }
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        if crop_spec is not None:
+            payload["crop_spec"] = crop_spec
+        _atomic_write_json(path, payload)
     return path
 
 
@@ -327,8 +363,14 @@ def _ensure_highres_scan(
 ) -> Path:
     """Lazily fetch or render `_w3000` scan for dense tiling / gutter recovery; fallback cleanly if offline."""
     hi_path = scans_dir / f"n{scan_page:04d}_w3000.jpg"
-    if hi_path.is_file():
+    if is_valid_image_file(hi_path):
         return hi_path
+    if hi_path.exists():
+        with contextlib.suppress(OSError):
+            hi_path.unlink(missing_ok=True)
+            orient_sidecar_path(hi_path).unlink(missing_ok=True)
+
+    canon_rot = read_canonical_scan_rotation(scans_dir, scan_page)
     meta_file = scans_dir.parent / "volume_metadata.json"
     if meta_file.is_file():
         try:
@@ -339,16 +381,29 @@ def _ensure_highres_scan(
                 from openindica_census.pdf_client import LocalPDFClient
 
                 pdf_client = LocalPDFClient(Path(local_pdf), doc_id=ia_id)
+                if pdf_client.should_skip_highres_render(scan_page, max_native_width=2100):
+                    return fallback_path
                 return pdf_client.render_page_image(
                     scan_page=scan_page,
                     dest_dir=scans_dir,
                     width=3000,
+                    auto_orient=(canon_rot is None),
+                    fixed_rotation_deg=canon_rot,
                 ).local_path
             item_url = str(src_meta.get("item_url") or "").strip()
             if local_pdf or (item_url and "archive.org" not in item_url):
                 return fallback_path
         except (OSError, ValueError, RuntimeError):
             pass
+
+    scandata: dict[str, Any] | None = None
+    scandata_file = scans_dir.parent / "scandata.json"
+    if scandata_file.is_file():
+        with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+            loaded_sd = json.loads(scandata_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_sd, dict):
+                scandata = loaded_sd
+
     try:
         with IAClient(timeout=60.0) as ia:
             hi_scan = ia.fetch_highres_page_image(
@@ -356,30 +411,59 @@ def _ensure_highres_scan(
                 scan_page=scan_page,
                 dest_dir=scans_dir,
                 width=3000,
+                scandata=scandata,
+                auto_orient=(canon_rot is None),
+                fixed_rotation_deg=canon_rot,
             )
             return hi_scan.local_path
     except (httpx.HTTPError, OSError, ValueError, RuntimeError):
         return fallback_path
 
 
+def _has_paddle_credentials_or_mock(paddle_client: PaddleOCRClient | None = None) -> bool:
+    return bool(
+        paddle_client is not None
+        or os.environ.get("PADDLEOCR_API_KEY")
+        or PaddleOCRClient is not _ORIG_PADDLE_CLIENT_CLS
+    )
+
+
 def _maybe_run_paddle(
     scan: PageScan,
     paddle_dir: Path,
     enable_paddle: bool,
+    *,
+    paddle_client: PaddleOCRClient | None = None,
+    overwrite: bool = False,
 ) -> tuple[PaddlePageResult | None, Path | None]:
     if not enable_paddle:
         return None, None
     sidecar = paddle_sidecar_path(paddle_dir, scan.scan_page)
-    cached = load_paddle_sidecar(sidecar)
-    if cached is not None:
-        return cached, sidecar
-    if not os.environ.get("PADDLEOCR_API_KEY"):
+    if not overwrite:
+        cached = load_paddle_sidecar(sidecar)
+        if cached is not None:
+            return cached, sidecar
+    if not _has_paddle_credentials_or_mock(paddle_client):
         return None, None
     try:
+        if paddle_client is not None:
+            with _PADDLE_SEM:
+                res = paddle_client.analyze_page(
+                    scan.local_path,
+                    sidecar_path=sidecar,
+                    overwrite=overwrite,
+                )
+                return res, sidecar
         with _PADDLE_SEM, PaddleOCRClient() as pc:
-            res = pc.analyze_page(scan.local_path, sidecar_path=sidecar)
+            res = pc.analyze_page(scan.local_path, sidecar_path=sidecar, overwrite=overwrite)
             return res, sidecar
-    except (httpx.HTTPError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
+    except (httpx.HTTPError, KeyError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+        logger.warning(
+            "PaddleOCR sidecar failed on scan page n%04d (%s): %s",
+            scan.scan_page,
+            scan.local_path.name,
+            exc,
+        )
         return None, None
 
 
@@ -407,11 +491,17 @@ def _match_crop_row_to_table_row(
 
     for idx, cr in enumerate(non_sec):
         c_lbl = normalize_row_label(cr.get("row_label", ""))
-        if t_lbl and c_lbl and not is_generic and c_lbl not in _GENERIC_ROW_LABELS and t_lbl != c_lbl:
-            from difflib import SequenceMatcher
-
-            if SequenceMatcher(None, t_lbl, c_lbl).ratio() < 0.78:
+        c_is_generic = (not c_lbl) or (c_lbl in _GENERIC_ROW_LABELS)
+        # Anti-transplant guard: never match a named non-generic target row (e.g. "Tenali (M)")
+        # onto an empty/generic crop row, nor onto a distinct named city/unit.
+        if t_lbl and not is_generic:
+            if c_is_generic:
                 continue
+            if t_lbl != c_lbl:
+                from difflib import SequenceMatcher
+
+                if SequenceMatcher(None, t_lbl, c_lbl).ratio() < 0.78:
+                    continue
 
         score = 0.0
         if cr.get("row_type") == t_type:
@@ -422,7 +512,6 @@ def _match_crop_row_to_table_row(
         c_cells = [str(c).strip() for c in (cr.get("cells") or [])]
         matches = 0
         partial_credit = 0.0
-        n_cmp = 0
         if col_map:
             pairs = [
                 (mc_i, tbl_ci)
@@ -432,34 +521,43 @@ def _match_crop_row_to_table_row(
         else:
             n_min = min(len(t_cells), len(c_cells))
             pairs = [(i, i) for i in range(n_min)]
-        n_cmp = len(pairs)
 
+        # Only score numeric / explicit-nil data cells; never count sector codes ('T'/'R'/'U') or blanks!
+        n_num_cmp = 0
         for mc_i, tbl_ci in pairs:
             tv = t_cells[tbl_ci]
             cv = c_cells[mc_i]
-            if tv == cv:
+            ptv = parse_census_number(tv)
+            pcv = parse_census_number(cv)
+            tv_has_digit = any(ch.isdigit() for ch in tv)
+            cv_has_digit = any(ch.isdigit() for ch in cv)
+            tv_explicit_nil = bool(tv) and ptv.is_nil
+            cv_explicit_nil = bool(cv) and pcv.is_nil
+            if not (
+                ptv.value is not None
+                or pcv.value is not None
+                or tv_has_digit
+                or cv_has_digit
+                or tv_explicit_nil
+                or cv_explicit_nil
+            ):
+                continue
+            n_num_cmp += 1
+            if (
+                ptv.value is not None
+                and pcv.value is not None
+                and abs(ptv.value - pcv.value) <= 1e-6
+            ) or (tv_explicit_nil and cv_explicit_nil):
                 matches += 1
-            else:
-                ptv = parse_census_number(tv)
-                pcv = parse_census_number(cv)
-                if (
-                    (
-                        ptv.value is not None
-                        and pcv.value is not None
-                        and abs(ptv.value - pcv.value) <= 1e-6
-                    )
-                    or (ptv.is_nil and pcv.is_nil)
-                ):
-                    matches += 1
-                elif tv and cv:
-                    from difflib import SequenceMatcher
+            elif tv_has_digit and cv_has_digit:
+                from difflib import SequenceMatcher
 
-                    sim = SequenceMatcher(None, tv, cv).ratio()
-                    if sim >= 0.70:
-                        partial_credit += 0.60 * sim
+                sim = SequenceMatcher(None, tv, cv).ratio()
+                if sim >= 0.70:
+                    partial_credit += 0.60 * sim
 
-        if n_cmp > 0:
-            score += 2.0 * ((matches + partial_credit) / n_cmp)
+        if n_num_cmp > 0:
+            score += 2.0 * ((matches + partial_credit) / n_num_cmp)
         if expected_pos is not None:
             score -= 0.03 * abs(idx - expected_pos)
 
@@ -468,7 +566,7 @@ def _match_crop_row_to_table_row(
             best_row = cr
             best_matches = matches
             best_partial = partial_credit
-            best_cmp = n_cmp
+            best_cmp = n_num_cmp
 
     if best_row is None:
         return None
@@ -580,6 +678,7 @@ def _recover_illegible_cells(
     schema: dict[str, Any],
     tiers_used: list[str],
     crops_provenance: list[dict[str, Any]],
+    overwrite: bool = False,
 ) -> tuple[dict[str, Any], ReconciliationReport, float, list[dict[str, Any]]]:
     """Use `_w3000` edge-gutter & row-band crops + Paddle witness to recover `[illegible]` cells."""
     if not report.illegible_cells:
@@ -636,7 +735,7 @@ def _recover_illegible_cells(
             schema_name="census_table_v1",
         )
         extra_cost += res.cost_usd
-        _save_raw_payload(raw_dir, scan.scan_page, tag, res, crop_prov)
+        _save_raw_payload(raw_dir, scan.scan_page, tag, res, crop_prov, overwrite=overwrite)
         if not res.parsed_json:
             return
         coerced, _ = validate_and_coerce_extraction(res.parsed_json, schema)
@@ -791,6 +890,7 @@ def _surgical_row_crop_retry(
     schema: dict[str, Any],
     tiers_used: list[str],
     crops_provenance: list[dict[str, Any]],
+    overwrite: bool = False,
 ) -> tuple[dict[str, Any], ReconciliationReport, float]:
     """Run targeted zoomed `_w3000` row-band crops (column-sliced on wide tables >=15 cols)."""
     if report.failed == 0:
@@ -889,7 +989,7 @@ def _surgical_row_crop_retry(
             schema_name="census_table_v1",
         )
         extra_cost += res.cost_usd
-        _save_raw_payload(raw_dir, scan.scan_page, f"surg_{idx_c}", res, crop_prov)
+        _save_raw_payload(raw_dir, scan.scan_page, f"surg_{idx_c}", res, crop_prov, overwrite=overwrite)
         if not res.parsed_json:
             continue
         coerced, _ = validate_and_coerce_extraction(res.parsed_json, schema)
@@ -929,7 +1029,11 @@ def _surgical_row_crop_retry(
 
         if changed:
             cand_rep = reconcile_table(cand)
-            if cand_rep.failed < cur_rep.failed and len(cand_rep.width_mismatches) <= len(cur_rep.width_mismatches):
+            if (
+                cand_rep.failed < cur_rep.failed
+                and len(cand_rep.width_mismatches) <= len(cur_rep.width_mismatches)
+                and len(cand_rep.illegible_cells) <= len(cur_rep.illegible_cells)
+            ):
                 working = cand
                 cur_rep = cand_rep
 
@@ -948,6 +1052,7 @@ def _run_2d_col_row_tiling(
     sys_prompt: str,
     schema: dict[str, Any],
     crops_provenance: list[dict[str, Any]],
+    overwrite: bool = False,
 ) -> tuple[dict[str, Any] | None, float]:
     """Run 2D column-group x row-band tiling on ultra-dense wide tables (cols >= 24)."""
     hi_path = _ensure_highres_scan(scan.ia_id, scan.scan_page, scans_dir, scan.local_path)
@@ -979,7 +1084,7 @@ def _run_2d_col_row_tiling(
             schema_name="census_table_v1",
         )
         cost += res.cost_usd
-        _save_raw_payload(raw_dir, scan.scan_page, f"tile_{idx}", res, tile_prov)
+        _save_raw_payload(raw_dir, scan.scan_page, f"tile_{idx}", res, tile_prov, overwrite=overwrite)
         coerced, _ = validate_and_coerce_extraction(res.parsed_json, schema)
         tile_tables.append(coerced)
 
@@ -1025,10 +1130,37 @@ def _process_single_page(
     enable_gutter_recovery: bool = True,
     enable_surgical_row_crops: bool = True,
     overwrite: bool = False,
+    ember_client: MuseEmberClient | None = None,
+    paddle_client: PaddleOCRClient | None = None,
+    backup_client_getter: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
-    """Run Stage 1 extraction + guardrails for one scan page (resumable)."""
+    """Run Stage 1 extraction + guardrails for one scan page (resumable & self-healing)."""
     if page_cache_path.exists() and not overwrite:
-        return json.loads(page_cache_path.read_text(encoding="utf-8"))
+        try:
+            cached_rec = json.loads(page_cache_path.read_text(encoding="utf-8"))
+            if not isinstance(cached_rec, dict) or "extraction" not in cached_rec:
+                raise ValueError("Missing 'extraction' key in Stage-1 page checkpoint")
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.warning(
+                "Corrupt Stage-1 checkpoint %s (%s); re-extracting n%04d.",
+                page_cache_path,
+                exc,
+                scan.scan_page,
+            )
+        else:
+            if enable_paddle:
+                expected_sc = paddle_sidecar_path(paddle_dir, scan.scan_page)
+                if load_paddle_sidecar(expected_sc) is None:
+                    p_res, p_sc = _maybe_run_paddle(
+                        scan,
+                        paddle_dir,
+                        True,
+                        paddle_client=paddle_client,
+                    )
+                    if p_res is not None and p_sc is not None:
+                        cached_rec["paddle_sidecar_path"] = str(p_sc)
+                        _atomic_write_json(page_cache_path, cached_rec)
+            return cached_rec
 
     sys_prompt = load_prompt("census_system_v2")
     usr_strict = load_prompt("census_user_strict_v2")
@@ -1041,10 +1173,21 @@ def _process_single_page(
     crops_provenance: list[dict[str, Any]] = []
     paddle_witness_notes: list[dict[str, Any]] = []
 
-    paddle_res, paddle_sidecar = _maybe_run_paddle(scan, paddle_dir, enable_paddle)
+    paddle_res, paddle_sidecar = _maybe_run_paddle(
+        scan,
+        paddle_dir,
+        enable_paddle,
+        paddle_client=paddle_client,
+        overwrite=overwrite,
+    )
     paddle_blocks = paddle_res.blocks if paddle_res else None
 
-    with MuseEmberClient() as ember:
+    ember_cm = (
+        contextlib.nullcontext(ember_client)
+        if ember_client is not None
+        else MuseEmberClient()
+    )
+    with ember_cm as ember:
         res: ExtractionResult = ember.extract_image(
             image_path=scan.local_path,
             system_prompt=sys_prompt,
@@ -1055,7 +1198,7 @@ def _process_single_page(
             reasoning_effort="minimal",
         )
         total_cost += res.cost_usd
-        _save_raw_payload(raw_dir, scan.scan_page, "tier1_ember", res, strict_prov)
+        _save_raw_payload(raw_dir, scan.scan_page, "tier1_ember", res, strict_prov, overwrite=overwrite)
 
         best_table, post_proc = validate_and_coerce_extraction(res.parsed_json, schema)
         active_prov = strict_prov
@@ -1080,7 +1223,7 @@ def _process_single_page(
                     upscale=1.5,
                 )
                 total_cost += res_in.cost_usd
-                _save_raw_payload(raw_dir, scan.scan_page, "inset_crop", res_in, strict_prov)
+                _save_raw_payload(raw_dir, scan.scan_page, "inset_crop", res_in, strict_prov, overwrite=overwrite)
                 inset_tbl, _ = validate_and_coerce_extraction(res_in.parsed_json, schema)
                 if inset_tbl.get("columns") and inset_tbl.get("rows"):
                     best_table["page_class"] = "prose_with_inset_table"
@@ -1123,6 +1266,7 @@ def _process_single_page(
                 sys_prompt=sys_prompt,
                 schema=schema,
                 crops_provenance=crops_provenance,
+                overwrite=overwrite,
             )
             total_cost += tile_cost
             if tiled_tbl is not None:
@@ -1179,7 +1323,7 @@ def _process_single_page(
                     schema_name="census_table_v1",
                 )
                 total_cost += r_band.cost_usd
-                _save_raw_payload(raw_dir, scan.scan_page, f"band_{b_idx}", r_band, strict_prov)
+                _save_raw_payload(raw_dir, scan.scan_page, f"band_{b_idx}", r_band, strict_prov, overwrite=overwrite)
                 b_tbl, _ = validate_and_coerce_extraction(r_band.parsed_json, schema)
                 band_tables.append(b_tbl)
 
@@ -1217,6 +1361,7 @@ def _process_single_page(
                 schema=schema,
                 tiers_used=tiers_used,
                 crops_provenance=crops_provenance,
+                overwrite=overwrite,
             )
             total_cost += gut_cost
 
@@ -1235,6 +1380,7 @@ def _process_single_page(
                 schema=schema,
                 tiers_used=tiers_used,
                 crops_provenance=crops_provenance,
+                overwrite=overwrite,
             )
             total_cost += surg_cost
 
@@ -1255,8 +1401,20 @@ def _process_single_page(
         if len(best_rep.width_mismatches) > 3:
             escalation_reasons.append(f"width_mismatches={len(best_rep.width_mismatches)}>3")
 
+    has_gemini_creds = bool(
+        os.environ.get("GEMINI_API_KEY")
+        or GeminiFlashClient is not _ORIG_GEMINI_FLASH_CLS
+        or GeminiHeliumClient is not _ORIG_GEMINI_HELIUM_CLS
+        or GeminiHydrogenClient is not _ORIG_GEMINI_HYDROGEN_CLS
+    )
+    has_qwen_creds = bool(
+        os.environ.get("DASHSCOPE_API_KEY")
+        or QwenFlashClient is not _ORIG_QWEN_FLASH_CLS
+        or QwenMaxClient is not _ORIG_QWEN_MAX_CLS
+    )
+
     if escalation_reasons and resolved_backup in ("flash", "helium", "hydrogen"):
-        if not os.environ.get("GEMINI_API_KEY"):
+        if not has_gemini_creds:
             logger.warning(
                 "Skipping Tier-2 %s escalation on n%04d: GEMINI_API_KEY is not set.",
                 resolved_backup,
@@ -1271,7 +1429,13 @@ def _process_single_page(
             }
             tier_tag, client_cls, raw_tag = gemini_map[resolved_backup]
             tiers_used.append(tier_tag)
-            with client_cls(thinking_level="low") as gemini:
+            shared_gem = backup_client_getter(resolved_backup) if backup_client_getter else None
+            gem_cm = (
+                contextlib.nullcontext(shared_gem)
+                if shared_gem is not None
+                else client_cls(thinking_level="low")
+            )
+            with gem_cm as gemini:
                 res_g = gemini.extract_image(
                     image_path=scan.local_path,
                     system_prompt=sys_prompt,
@@ -1279,7 +1443,7 @@ def _process_single_page(
                     json_schema=schema,
                 )
                 total_cost += res_g.cost_usd
-                _save_raw_payload(raw_dir, scan.scan_page, raw_tag, res_g, strict_prov)
+                _save_raw_payload(raw_dir, scan.scan_page, raw_tag, res_g, strict_prov, overwrite=overwrite)
                 if res_g.parsed_json:
                     g_tbl, g_pp = validate_and_coerce_extraction(res_g.parsed_json, schema)
                     rep_g = reconcile_table(g_tbl)
@@ -1290,7 +1454,7 @@ def _process_single_page(
                         active_prov = strict_prov
                         active_result = res_g
     elif escalation_reasons and resolved_backup in ("qwen", "qwen-flash"):
-        if not os.environ.get("DASHSCOPE_API_KEY"):
+        if not has_qwen_creds:
             logger.warning(
                 "Skipping Tier-2 %s escalation on n%04d: DASHSCOPE_API_KEY is not set.",
                 resolved_backup,
@@ -1301,7 +1465,9 @@ def _process_single_page(
             is_qflash = resolved_backup == "qwen-flash"
             tiers_used.append("tier2_qwen38_flash" if is_qflash else "tier2_qwen4_max_nothink")
             q_cls = QwenFlashClient if is_qflash else QwenMaxClient
-            with q_cls() as qwen:
+            shared_qwen = backup_client_getter(resolved_backup) if backup_client_getter else None
+            qwen_cm = contextlib.nullcontext(shared_qwen) if shared_qwen is not None else q_cls()
+            with qwen_cm as qwen:
                 res_q = qwen.extract_image(
                     image_path=scan.local_path,
                     system_prompt=sys_prompt,
@@ -1314,6 +1480,7 @@ def _process_single_page(
                     "tier2_qwen_flash" if is_qflash else "tier2_qwen",
                     res_q,
                     qwen_prov,
+                    overwrite=overwrite,
                 )
                 if res_q.parsed_json:
                     q_tbl, q_pp = validate_and_coerce_extraction(res_q.parsed_json, schema)
@@ -1400,9 +1567,59 @@ def _process_single_page(
         "confirmed_errata": [],
         "extraction": best_table,
     }
-    page_cache_path.parent.mkdir(parents=True, exist_ok=True)
-    page_cache_path.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(page_cache_path, record)
     return record
+
+
+def _distinct_named_entities(table: dict[str, Any]) -> set[str]:
+    """Extract normalized non-generic entity names from `row_label` and `group_path`."""
+    import re
+
+    entities: set[str] = set()
+    sector_tokens = _GENERIC_ROW_LABELS | {"t", "r", "u", "rural", "urban", "persons"}
+    for r in table.get("rows") or []:
+        if r.get("row_type") == "section_header":
+            continue
+        candidates = [str(r.get("row_label") or ""), *(str(g) for g in (r.get("group_path") or []))]
+        for raw in candidates:
+            norm = normalize_row_label(raw)
+            norm = re.sub(r"^\d+[\.\)]\s*", "", norm).strip(" .:-*")
+            if len(norm) >= 3 and norm not in sector_tokens:
+                entities.add(norm)
+    return entities
+
+
+def _is_vertical_broadsheet_continuation_pair(
+    v_rec: dict[str, Any],
+    r_rec: dict[str, Any],
+) -> bool:
+    """Return True when two pages are a vertical continuation (e.g. rotated broadsheets), NOT a facing spread."""
+    v_ext = v_rec.get("extraction") or {}
+    r_ext = r_rec.get("extraction") or {}
+    if not can_continue_vertically(v_ext, r_ext):
+        return False
+    v_last = _last_printed_col_num(v_ext)
+    r_first = _first_printed_col_num(r_ext)
+    if v_last is not None and r_first is not None and 0 < (r_first - v_last) <= 3:
+        return False
+    v_ents = _distinct_named_entities(v_ext)
+    r_ents = _distinct_named_entities(r_ext)
+    if len(v_ents) >= 3 and len(r_ents) >= 3:
+        overlap = len(v_ents & r_ents) / max(1, min(len(v_ents), len(r_ents)))
+        v_rot = int((v_rec.get("image_provenance") or {}).get("applied_rotation_deg") or 0)
+        r_rot = int((r_rec.get("image_provenance") or {}).get("applied_rotation_deg") or 0)
+        r_has_no_col_nums = r_first is None
+        if overlap < 0.25 and (v_rot in (90, 270) or r_rot in (90, 270) or r_has_no_col_nums):
+            return True
+    return False
+
+
+def _can_pair_records_as_facing_spread(v_rec: dict[str, Any], r_rec: dict[str, Any]) -> bool:
+    v_ext = v_rec.get("extraction") or {}
+    r_ext = r_rec.get("extraction") or {}
+    if not can_pair_facing_spread(v_ext, r_ext):
+        return False
+    return not _is_vertical_broadsheet_continuation_pair(v_rec, r_rec)
 
 
 def _retry_mismatched_spreads(
@@ -1412,19 +1629,37 @@ def _retry_mismatched_spreads(
     raw_dir: Path,
     crops_dir: Path,
     schema: dict[str, Any],
+    *,
+    ember_client: MuseEmberClient | None = None,
+    overwrite: bool = False,
 ) -> None:
     """Re-extract recto halves with verso skeleton guidance when spread alignment mismatches."""
+    has_candidates = any(
+        _can_pair_records_as_facing_spread(
+            ordered_records[k],
+            ordered_records[k + 1],
+        )
+        for k in range(max(0, len(ordered_records) - 1))
+    )
+    if not has_candidates:
+        return
+
     sys_prompt = load_prompt("census_system_v2")
     guided_prov = prompt_provenance("census_recto_guided_v1")
 
-    with MuseEmberClient() as ember:
+    ember_cm = (
+        contextlib.nullcontext(ember_client)
+        if ember_client is not None
+        else MuseEmberClient()
+    )
+    with ember_cm as ember:
         i = 0
         while i + 1 < len(ordered_records):
             v_rec = ordered_records[i]
             r_rec = ordered_records[i + 1]
             v_ext = v_rec.get("extraction") or {}
             r_ext = r_rec.get("extraction") or {}
-            if not can_pair_facing_spread(v_ext, r_ext):
+            if not _can_pair_records_as_facing_spread(v_rec, r_rec):
                 i += 1
                 continue
 
@@ -1473,9 +1708,7 @@ def _retry_mismatched_spreads(
                             v_rec["extraction"] = tiled_v
                             v_ext = tiled_v
                             v_rec["reconciliation"] = reconcile_table(tiled_v).to_dict()
-                    (pages_dir / f"n{v_scan_page:04d}.json").write_text(
-                        json.dumps(v_rec, indent=2, ensure_ascii=False), encoding="utf-8"
-                    )
+                    _atomic_write_json(pages_dir / f"n{v_scan_page:04d}.json", v_rec)
 
             diag = detect_spread_mismatch_or_merged_rows(v_ext, r_ext)
             if diag is None or "tier1e_verso_guided_recto" in (r_rec.get("tiers_used") or []):
@@ -1523,7 +1756,9 @@ def _retry_mismatched_spreads(
                         schema_name="census_table_v1",
                     )
                     guided_cost += res_g.cost_usd
-                    _save_raw_payload(raw_dir, r_scan_page, f"guided_band_{b_idx}", res_g, guided_prov)
+                    _save_raw_payload(
+                        raw_dir, r_scan_page, f"guided_band_{b_idx}", res_g, guided_prov, overwrite=overwrite
+                    )
                     b_tbl, _ = validate_and_coerce_extraction(res_g.parsed_json, schema)
                     band_outs.append(b_tbl)
                 if len(band_outs) == 2 and (band_outs[0].get("rows") or band_outs[1].get("rows")):
@@ -1544,7 +1779,7 @@ def _retry_mismatched_spreads(
                     schema_name="census_table_v1",
                 )
                 guided_cost += res_g.cost_usd
-                _save_raw_payload(raw_dir, r_scan_page, "guided_recto", res_g, guided_prov)
+                _save_raw_payload(raw_dir, r_scan_page, "guided_recto", res_g, guided_prov, overwrite=overwrite)
                 if res_g.parsed_json:
                     guided_tbl, _ = validate_and_coerce_extraction(res_g.parsed_json, schema)
 
@@ -1565,10 +1800,14 @@ def _retry_mismatched_spreads(
                 new_rep = reconcile_table(guided_tbl)
                 old_pr = old_rep.pass_rate if old_rep.pass_rate is not None else 1.0
                 new_pr = new_rep.pass_rate if new_rep.pass_rate is not None else 1.0
+                old_ents = _distinct_named_entities(r_ext)
+                new_ents = _distinct_named_entities(guided_tbl)
+                dropped_named_entities = len(old_ents - new_ents) >= 3
                 no_degradation = (
                     len(new_rep.width_mismatches) <= len(old_rep.width_mismatches)
                     and new_empty <= old_empty
                     and new_pr >= old_pr - 0.05
+                    and not dropped_named_entities
                 )
                 if (
                     (new_dist < old_dist or new_slash < old_slash)
@@ -1579,9 +1818,7 @@ def _retry_mismatched_spreads(
                     r_rec["extraction"] = guided_tbl
                     r_rec["reconciliation"] = new_rep.to_dict()
 
-            (pages_dir / f"n{r_scan_page:04d}.json").write_text(
-                json.dumps(r_rec, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+            _atomic_write_json(pages_dir / f"n{r_scan_page:04d}.json", r_rec)
             i += 2
 
 
@@ -1590,7 +1827,7 @@ def _assemble_tables_from_records(
     *,
     stitch_continuations: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Pair facing spreads and optionally stitch vertical continuations deterministically."""
+    """Pair facing spreads (including N-page horizontal chains) and optionally stitch vertical continuations."""
     assembled: list[dict[str, Any]] = []
     spread_warnings: list[str] = []
 
@@ -1604,20 +1841,73 @@ def _assemble_tables_from_records(
             continue
 
         if i + 1 < len(ordered_records):
-            nxt_ext = ordered_records[i + 1].get("extraction") or {}
-            if can_pair_facing_spread(ext, nxt_ext):
+            nxt_rec = ordered_records[i + 1]
+            nxt_ext = nxt_rec.get("extraction") or {}
+            if _can_pair_records_as_facing_spread(rec, nxt_rec):
                 stitched, warns = stitch_facing_spread(ext, nxt_ext)
                 spread_warnings.extend(warns)
                 assembled.append(stitched)
                 i += 2
                 continue
 
-        assembled.append(json.loads(json.dumps(ext)))
+        tbl_copy = json.loads(json.dumps(ext))
+        if not tbl_copy.get("source_scan_pages") and rec.get("scan_page") is not None:
+            tbl_copy["source_scan_pages"] = [int(rec["scan_page"])]
+        for r_idx_pos, r_item in enumerate(tbl_copy.get("rows") or []):
+            if r_item.get("source_scan_page") is None and rec.get("scan_page") is not None:
+                r_item["source_scan_page"] = int(rec["scan_page"])
+            r_item.setdefault("source_row_index", int(r_item.get("row_index", r_idx_pos)))
+        assembled.append(tbl_copy)
         i += 1
+
+    import openindica_census.stitch as _stitch_mod
+
+    _chain_fn = getattr(_stitch_mod, "stitch_horizontal_spread_chain", None)
+    if callable(_chain_fn):
+        chain_out = _chain_fn(assembled)
+        if isinstance(chain_out, tuple) and len(chain_out) == 2:
+            assembled, chain_warns = chain_out
+            spread_warnings.extend(chain_warns)
+        elif isinstance(chain_out, list):
+            assembled = chain_out
 
     if stitch_continuations:
         assembled = stitch_vertical_continuations(assembled)
     return assembled, spread_warnings
+
+
+def _resolve_local_col_index(
+    col: dict[str, Any],
+    all_cols: list[dict[str, Any]],
+    global_ci: int,
+    n_local_cols: int,
+) -> int | None:
+    """Resolve 0-based local column index on `col`'s physical page across N-spread stitched tables."""
+    if n_local_cols <= 0:
+        return None
+    if (
+        len(all_cols) == n_local_cols
+        and col.get("source_col_index") is None
+        and col.get("spread_slot") is None
+        and col.get("spread_half") is None
+    ):
+        return global_ci if 0 <= global_ci < n_local_cols else None
+    if col.get("source_col_index") is not None:
+        lci = int(col["source_col_index"])
+        return lci if 0 <= lci < n_local_cols else None
+    slot = int(col.get("spread_slot", 0) or 0)
+    half = "recto" if col.get("spread_half") == "recto" else "verso"
+    same_half = [
+        idx
+        for idx, c in enumerate(all_cols)
+        if int(c.get("spread_slot", 0) or 0) == slot
+        and ("recto" if c.get("spread_half") == "recto" else "verso") == half
+    ]
+    if global_ci in same_half:
+        pos = same_half.index(global_ci)
+        if 0 <= pos < n_local_cols:
+            return pos
+    return global_ci if (len(all_cols) == n_local_cols and 0 <= global_ci < n_local_cols) else None
 
 
 def _build_half_crop_plan(
@@ -1635,6 +1925,8 @@ def _build_half_crop_plan(
     scans_dir: Path,
     pages_dir: Path,
     explicit_local_ridxs: list[int] | None = None,
+    spread_slot: int = 0,
+    tbl_scans: list[int] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve local row/column coordinates and scan path for one half/page-cluster of a check failure."""
     page_ext = page_rec.get("extraction") or {}
@@ -1646,21 +1938,12 @@ def _build_half_crop_plan(
     page_rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(page_rows)}
 
     local_cols = page_ext.get("columns") or []
-    if len(local_cols) == len(cols):
-        local_col_indices = [ci for ci in target_stitched_cols if 0 <= ci < len(local_cols)]
-    elif is_recto_target:
-        recto_offset = sum(1 for c in cols if c.get("spread_half") != "recto")
-        local_col_indices = [
-            ci - recto_offset
-            for ci in target_stitched_cols
-            if 0 <= (ci - recto_offset) < len(local_cols)
-        ]
-    else:
-        local_col_indices = [
-            int(cols[ci].get("source_col_index", ci))
-            for ci in target_stitched_cols
-            if 0 <= int(cols[ci].get("source_col_index", ci)) < len(local_cols)
-        ]
+    resolved_lcis = [
+        _resolve_local_col_index(cols[ci], cols, ci, len(local_cols))
+        for ci in target_stitched_cols
+        if 0 <= ci < len(cols)
+    ]
+    local_col_indices = sorted({lci for lci in resolved_lcis if lci is not None})
     if not local_col_indices:
         return None
 
@@ -1670,19 +1953,24 @@ def _build_half_crop_plan(
         if src_ri not in page_rows_by_idx:
             return None
         target_local_ridxs = [src_ri]
+        rep_col = (
+            cols[target_stitched_cols[0]]
+            if (target_stitched_cols and 0 <= target_stitched_cols[0] < len(cols))
+            else {"spread_slot": spread_slot, "spread_half": "recto" if is_recto_target else "verso"}
+        )
+        def_scans = tbl_scans if tbl_scans is not None else [default_sp]
         if chk.row_indices and len(chk.row_indices) <= 16:
             for c_ri in chk.row_indices:
                 cr_obj = rows_by_idx.get(c_ri)
                 if not cr_obj:
                     continue
-                if is_recto_target:
-                    if (
-                        cr_obj.get("recto_source_scan_page") == row_sp
-                        and cr_obj.get("recto_source_row_index") is not None
-                    ):
-                        target_local_ridxs.append(int(cr_obj["recto_source_row_index"]))
-                elif int(cr_obj.get("source_scan_page") or default_sp) == row_sp:
-                    target_local_ridxs.append(int(cr_obj.get("source_row_index", c_ri)))
+                cr_sp, cr_local_ri = resolve_cell_provenance(
+                    cr_obj,
+                    rep_col,
+                    default_scan_pages=def_scans,
+                )
+                if cr_sp == row_sp and cr_local_ri is not None and int(cr_local_ri) in page_rows_by_idx:
+                    target_local_ridxs.append(int(cr_local_ri))
         target_local_ridxs = sorted(set(target_local_ridxs))
 
     if not target_local_ridxs:
@@ -1789,57 +2077,6 @@ def _apply_safe_crop_diff_edits(
     return agreed_all, bool(pending), pending
 
 
-def _commit_healed_edits(
-    plan: dict[str, Any],
-    edits: list[tuple[int, int, str]],
-    crop_rel: str,
-    pages_dir: Path,
-    *,
-    require_strict_reduce: bool = True,
-) -> bool:
-    """Apply crop-derived OCR slip fixes only if they do not regress single-page math checks."""
-    if not edits:
-        return False
-    page_rec = plan["page_rec"]
-    page_ext = plan["page_ext"]
-    base_rep = reconcile_table(page_ext)
-    cand_ext = json.loads(json.dumps(page_ext))
-    cand_rows = cand_ext.get("rows") or []
-    cand_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(cand_rows)}
-    for l_ri, lci, new_val in edits:
-        cr = cand_by_idx.get(l_ri)
-        if cr and 0 <= lci < len(cr.get("cells") or []):
-            cr["cells"][lci] = new_val
-    cand_rep = reconcile_table(cand_ext)
-    if require_strict_reduce:
-        if cand_rep.failed >= base_rep.failed:
-            return False
-    elif cand_rep.failed > base_rep.failed:
-        return False
-
-    page_rows_by_idx = plan["page_rows_by_idx"]
-    for l_ri, lci, new_val in edits:
-        orig_r = page_rows_by_idx.get(l_ri)
-        if orig_r and 0 <= lci < len(orig_r.get("cells") or []):
-            old_val = str(orig_r["cells"][lci])
-            orig_r["cells"][lci] = new_val
-            _stamp_healed_col(orig_r, lci, crop_rel, old_val=old_val)
-
-    page_rec["reconciliation"] = reconcile_table(page_ext).to_dict()
-    page_ext["healed_coords"] = sorted(
-        [
-            [int(r.get("row_index", idx)), int(ci)]
-            for idx, r in enumerate(plan["page_rows"])
-            for ci in (r.get("healed_cols") or [])
-        ]
-    )
-    row_sp = int(plan["row_sp"])
-    (pages_dir / f"n{row_sp:04d}.json").write_text(
-        json.dumps(page_rec, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-    return True
-
-
 def _cluster_local_row_indices(
     local_ridxs: list[int],
     page_rec: dict[str, Any],
@@ -1865,6 +2102,34 @@ def _cluster_local_row_indices(
     return clusters
 
 
+def _load_cached_raw_extraction_with_cost(
+    raw_dir: Path,
+    scan_page: int,
+    tag: str,
+    schema: dict[str, Any],
+) -> tuple[bool, dict[str, Any] | None, str, float, dict[str, Any] | None]:
+    """Load a previously saved Stage 1 raw payload with cached `cost_usd` & `crop_spec`."""
+    path = raw_dir / f"n{scan_page:04d}.{tag}.raw.json"
+    if not path.is_file():
+        return False, None, "", 0.0, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False, None, "", 0.0, None
+    except (OSError, json.JSONDecodeError):
+        return False, None, "", 0.0, None
+    content = str(data.get("content") or "")
+    parsed = extract_json_robust(content) if content.strip() else None
+    tbl = None
+    if parsed:
+        tbl, _ = validate_and_coerce_extraction(parsed, schema)
+    usage = data.get("usage") or {}
+    cached_cost = float(usage.get("cost_usd") or 0.0) if isinstance(usage, dict) else 0.0
+    raw_cspec = data.get("crop_spec")
+    crop_spec = dict(raw_cspec) if isinstance(raw_cspec, dict) else None
+    return True, tbl, str(data.get("model") or ""), cached_cost, crop_spec
+
+
 def _load_cached_raw_extraction(
     raw_dir: Path,
     scan_page: int,
@@ -1872,19 +2137,10 @@ def _load_cached_raw_extraction(
     schema: dict[str, Any],
 ) -> tuple[bool, dict[str, Any] | None, str]:
     """Load a previously saved Stage 1 raw payload if present; returns `(found, coerced_tbl, model)`."""
-    path = raw_dir / f"n{scan_page:04d}.{tag}.raw.json"
-    if not path.is_file():
-        return False, None, ""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False, None, ""
-    content = str(data.get("content") or "")
-    parsed = extract_json_robust(content) if content.strip() else None
-    tbl = None
-    if parsed:
-        tbl, _ = validate_and_coerce_extraction(parsed, schema)
-    return True, tbl, str(data.get("model") or "")
+    found, tbl, model, _cost, _cspec = _load_cached_raw_extraction_with_cost(
+        raw_dir, scan_page, tag, schema
+    )
+    return found, tbl, model
 
 
 def _check_has_orthogonal_cell_ambiguity(chk: Any, all_checks: list[Any]) -> bool:
@@ -1910,27 +2166,111 @@ def _check_has_orthogonal_cell_ambiguity(chk: Any, all_checks: list[Any]) -> boo
     return False
 
 
-def _paddle_corroborates_printed_value(
-    paddle_dir: Path | None,
-    scan_page: int | None,
-    printed_val: float | None,
-) -> bool:
-    """Return True if PaddleOCR sidecar on `scan_page` independently extracted a cell equal to `printed_val`."""
-    if paddle_dir is None or scan_page is None or printed_val is None:
-        return False
-    pres = load_paddle_sidecar(paddle_sidecar_path(paddle_dir, int(scan_page)))
-    if pres is None or not pres.markdown_text:
-        return False
-    import re
-
-    for cell_txt in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", pres.markdown_text, flags=re.IGNORECASE | re.DOTALL):
-        clean_txt = re.sub(r"<[^>]+>", " ", cell_txt).strip()
-        if not clean_txt:
+def _propagate_2d_paddle_heals_to_records(
+    *,
+    assembled: list[dict[str, Any]],
+    healed_events: list[dict[str, Any]],
+    rec_by_scan: dict[int, dict[str, Any]],
+    mark_dirty: Callable[[int], None],
+) -> None:
+    """Write $0 2D orthogonal Paddle heals back onto Stage-1 `ordered_records` before crop retries."""
+    for ev in healed_events:
+        t_idx = int(ev.get("table_index", -1))
+        if not (0 <= t_idx < len(assembled)):
             continue
-        pc = parse_census_number(clean_txt)
-        if pc.value is not None and not pc.is_nil and abs(pc.value - float(printed_val)) <= 1e-4:
-            return True
-    return False
+        tbl = assembled[t_idx]
+        cols = tbl.get("columns") or []
+        default_scans = [int(p) for p in (tbl.get("source_scan_pages") or [])]
+        rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(tbl.get("rows") or [])}
+        st_row = rows_by_idx.get(int(ev.get("row_index", -1)))
+        if st_row is None:
+            continue
+        g_ci = int(ev.get("col_index", -1))
+        col_meta = cols[g_ci] if 0 <= g_ci < len(cols) else {}
+        res_sp, res_ri = resolve_cell_provenance(
+            st_row,
+            col_meta,
+            default_scan_pages=default_scans,
+        )
+        sp = int(res_sp) if res_sp is not None else int(ev["scan_page"])
+        prec = rec_by_scan.get(sp)
+        if prec is None:
+            continue
+        p_ext = prec.get("extraction") or {}
+        p_cols = p_ext.get("columns") or []
+        p_rows = p_ext.get("rows") or []
+        p_rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(p_rows)}
+
+        local_ri = (
+            int(res_ri)
+            if res_ri is not None
+            else int(st_row.get("source_row_index", ev["row_index"]))
+        )
+        local_ci = _resolve_local_col_index(col_meta, cols, g_ci, len(p_cols))
+        if local_ci is None:
+            continue
+
+        target_r = p_rows_by_idx.get(local_ri)
+        if target_r is None or not (0 <= local_ci < len(target_r.get("cells") or [])):
+            continue
+        old_raw = str(ev.get("old_raw") or target_r["cells"][local_ci])
+        healed_raw = str(ev["healed_raw"])
+        target_r["cells"][local_ci] = healed_raw
+        _stamp_healed_col(
+            target_r,
+            local_ci,
+            f"paddle_ocr:2d_orthogonal:{old_raw}->{healed_raw}",
+            old_val=old_raw,
+        )
+        p_ext["healed_coords"] = sorted(
+            [
+                [int(r.get("row_index", idx)), int(ci)]
+                for idx, r in enumerate(p_rows)
+                for ci in (r.get("healed_cols") or [])
+            ]
+        )
+        prec["reconciliation"] = reconcile_table(p_ext).to_dict()
+        if "tier1_paddle_2d_orthogonal_heal" not in (prec.get("tiers_used") or []):
+            prec.setdefault("tiers_used", []).append("tier1_paddle_2d_orthogonal_heal")
+        mark_dirty(sp)
+
+
+def _find_systematic_circuit_breaker_rules(
+    table_id: str,
+    rep: ReconciliationReport,
+) -> set[tuple[str, tuple[int, ...]]]:
+    """Trip a $0 circuit-breaker when >=50% of rows (>=6 fails) fail a multi-col rule one-sidedly."""
+    grouped: dict[tuple[str, tuple[int, ...]], list[Any]] = {}
+    for chk in rep.checks:
+        col_tup = tuple(int(c) for c in (chk.col_indices or []))
+        if len(col_tup) < 3 or chk.row_indices:
+            continue
+        if chk.status in ("pass", "fail"):
+            grouped.setdefault((str(chk.rule), col_tup), []).append(chk)
+
+    tripped: set[tuple[str, tuple[int, ...]]] = set()
+    for (rule, col_tup), chks in grouped.items():
+        fails = [c for c in chks if c.status == "fail"]
+        n_fail = len(fails)
+        n_eval = len(chks)
+        if n_fail < 6 or (n_fail / max(1, n_eval)) < 0.50:
+            continue
+        n_pos = sum(1 for c in fails if (c.diff or 0.0) > 0)
+        n_neg = sum(1 for c in fails if (c.diff or 0.0) < 0)
+        one_sided_frac = max(n_pos, n_neg) / max(1, n_fail)
+        if one_sided_frac >= 0.85:
+            tripped.add((rule, col_tup))
+            logger.warning(
+                "Systematic rule circuit-breaker tripped on %s (%s cols=%s): "
+                "%d/%d rows failed (%.0f%% one-sided residuals); skipping zoomed VLM crops.",
+                table_id,
+                rule,
+                list(col_tup),
+                n_fail,
+                n_eval,
+                100.0 * one_sided_frac,
+            )
+    return tripped
 
 
 def _errata_col_sig(pos_list: list[int], local_col_indices: list[int]) -> str:
@@ -2012,15 +2352,33 @@ def _verify_errata_with_zoomed_crops(
         ordered_records, stitch_continuations=stitch_continuations
     )
 
+    # Pre-crop $0 2D Paddle orthogonal witness heal: close corroborated OCR slips before paid VLM crops
+    paddle_sidecars_dir = (pages_dir / "paddle") if (pages_dir / "paddle").is_dir() else None
+    if paddle_sidecars_dir is not None:
+        from openindica_census.paddle_corpus import heal_tables_with_2d_paddle_witness
+
+        healed_2d = heal_tables_with_2d_paddle_witness(assembled, paddle_sidecars_dir)
+        if healed_2d:
+            _propagate_2d_paddle_heals_to_records(
+                assembled=assembled,
+                healed_events=healed_2d,
+                rec_by_scan=rec_by_scan,
+                mark_dirty=_mark_dirty,
+            )
+            assembled, _ = _assemble_tables_from_records(
+                ordered_records, stitch_continuations=stitch_continuations
+            )
+
     # Prune stale `confirmed_errata` on disk whose check no longer fails post-Layer-1/stitching
     active_local_err_sigs: set[tuple[int, int, str, tuple[int, ...]]] = set()
     for tbl in assembled:
         rep_init = reconcile_table(tbl)
         if rep_init.failed == 0:
             continue
+        t_cols = tbl.get("columns") or []
         t_rows = tbl.get("rows") or []
         t_rows_by_idx = {int(r.get("row_index", i)): r for i, r in enumerate(t_rows)}
-        t_scans = tbl.get("source_scan_pages") or [ordered_records[0]["scan_page"]]
+        t_scans = [int(p) for p in (tbl.get("source_scan_pages") or [ordered_records[0]["scan_page"]])]
         def_sp = int(t_scans[0])
         for chk in rep_init.checks:
             if (
@@ -2033,18 +2391,17 @@ def _verify_errata_with_zoomed_crops(
             if ro is None:
                 continue
             ctup = tuple(int(c) for c in (chk.col_indices or []))
-            v_sp = int(ro.get("source_scan_page") or def_sp)
-            v_ri = int(ro.get("source_row_index", chk.row_index))
-            active_local_err_sigs.add((v_sp, v_ri, str(chk.rule), ctup))
-            if ro.get("recto_source_scan_page") is not None and ro.get("recto_source_row_index") is not None:
-                active_local_err_sigs.add(
-                    (
-                        int(ro["recto_source_scan_page"]),
-                        int(ro["recto_source_row_index"]),
-                        str(chk.rule),
-                        ctup,
-                    )
-                )
+            recorded_any = False
+            for ci in ctup:
+                if 0 <= ci < len(t_cols):
+                    c_sp, c_ri = resolve_cell_provenance(ro, t_cols[ci], default_scan_pages=t_scans)
+                    if c_sp is not None and c_ri is not None:
+                        active_local_err_sigs.add((int(c_sp), int(c_ri), str(chk.rule), ctup))
+                        recorded_any = True
+            if not recorded_any:
+                v_sp = _pick_scan_page(ro.get("source_scan_page"), def_sp)
+                v_ri = int(ro.get("source_row_index", chk.row_index))
+                active_local_err_sigs.add((v_sp, v_ri, str(chk.rule), ctup))
 
     for sp_int, prec in rec_by_scan.items():
         old_errs = prec.get("confirmed_errata") or []
@@ -2068,8 +2425,28 @@ def _verify_errata_with_zoomed_crops(
     sys_prompt = load_prompt("census_system_v2")
     crop_prompt = load_prompt("census_crop_verify_v1")
     crop_prov = prompt_provenance("census_crop_verify_v1")
-    has_qwen = bool(os.environ.get("DASHSCOPE_API_KEY"))
-    has_gemini = bool(os.environ.get("GEMINI_API_KEY"))
+    has_qwen = bool(
+        os.environ.get("DASHSCOPE_API_KEY")
+        or QwenFlashClient is not _ORIG_QWEN_FLASH_CLS
+        or QwenMaxClient is not _ORIG_QWEN_MAX_CLS
+    )
+    has_gemini = bool(
+        os.environ.get("GEMINI_API_KEY")
+        or GeminiFlashClient is not _ORIG_GEMINI_FLASH_CLS
+        or GeminiHeliumClient is not _ORIG_GEMINI_HELIUM_CLS
+        or GeminiHydrogenClient is not _ORIG_GEMINI_HYDROGEN_CLS
+    )
+
+    is_jbig2_vol = False
+    meta_path_top = pages_dir.parent / "volume_metadata.json"
+    if meta_path_top.is_file():
+        with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+            vm_top = json.loads(meta_path_top.read_text(encoding="utf-8"))
+            if isinstance(vm_top, dict):
+                is_jbig2_vol = bool(
+                    vm_top.get("jbig2_detected")
+                    or (vm_top.get("source") or {}).get("jbig2_detected")
+                )
 
     use_flash = resolved_backup == "flash" and has_gemini
     use_helium = resolved_backup == "helium" and has_gemini
@@ -2079,9 +2456,7 @@ def _verify_errata_with_zoomed_crops(
         for sp in sorted(dirty_pages):
             prec = rec_by_scan.get(sp)
             if prec is not None:
-                (pages_dir / f"n{sp:04d}.json").write_text(
-                    json.dumps(prec, indent=2, ensure_ascii=False), encoding="utf-8"
-                )
+                _atomic_write_json(pages_dir / f"n{sp:04d}.json", prec)
         logger.warning(
             "Skipping Stage-1 zoomed errata verification for backup=%s: required API key is not set.",
             resolved_backup,
@@ -2098,11 +2473,13 @@ def _verify_errata_with_zoomed_crops(
         cols = tbl.get("columns") or []
         rows = tbl.get("rows") or []
         rows_by_idx = {int(r.get("row_index", idx)): r for idx, r in enumerate(rows)}
-        tbl_scans = [int(sp) for sp in (tbl.get("source_scan_pages") or [ordered_records[0]["scan_page"]])]
+        raw_tbl_scans = tbl.get("source_scan_pages")
+        tbl_scans = [int(sp) for sp in (raw_tbl_scans if raw_tbl_scans else [ordered_records[0]["scan_page"]])]
         default_sp = int(tbl_scans[0])
         tbl_scan_set = set(tbl_scans)
         tbl_records = [r for r in ordered_records if int(r["scan_page"]) in tbl_scan_set]
         table_id = f"{ia_id}_t{tbl_idx:03d}_n{default_sp:04d}"
+        tripped_rules = _find_systematic_circuit_breaker_rules(table_id, rep)
 
         horiz_fail_rows = {
             int(c.row_index)
@@ -2118,7 +2495,10 @@ def _verify_errata_with_zoomed_crops(
             if r_obj is None:
                 continue
 
-            chk_sig = (str(chk.rule), int(chk.row_index), tuple(int(c) for c in chk.col_indices))
+            chk_col_tup = tuple(int(c) for c in chk.col_indices)
+            if (str(chk.rule), chk_col_tup) in tripped_rules:
+                continue
+            chk_sig = (str(chk.rule), int(chk.row_index), chk_col_tup)
             if chk_sig in inspected_checks:
                 continue
             inspected_checks.add(chk_sig)
@@ -2136,75 +2516,78 @@ def _verify_errata_with_zoomed_crops(
                 part_stitched_rows = sorted({int(chk.row_index), *suspects[:15]})
                 all_rows_covered = False
 
-            verso_cols = [
-                ci
-                for ci in chk.col_indices
-                if 0 <= ci < len(cols) and cols[ci].get("spread_half") != "recto"
-            ]
-            recto_cols = [
-                ci
-                for ci in chk.col_indices
-                if 0 <= ci < len(cols) and cols[ci].get("spread_half") == "recto"
-            ]
-            if not verso_cols and not recto_cols:
-                verso_cols = list(chk.col_indices)
+            # Group check columns by `(spread_slot, spread_half)` so N-spread chains route each
+            # column slice to its true physical scan page & local row index!
+            half_col_groups: dict[tuple[int, str], list[int]] = {}
+            half_group_order: list[tuple[int, str]] = []
+            for ci in chk.col_indices:
+                if 0 <= ci < len(cols):
+                    slot_i = int(cols[ci].get("spread_slot", 0) or 0)
+                    half_s = "recto" if cols[ci].get("spread_half") == "recto" else "verso"
+                else:
+                    slot_i, half_s = 0, "verso"
+                gkey = (slot_i, half_s)
+                if gkey not in half_col_groups:
+                    half_col_groups[gkey] = []
+                    half_group_order.append(gkey)
+                half_col_groups[gkey].append(int(ci))
 
-            # Group participating stitched rows onto `(scan_page, is_recto, target_cols)` buckets
-            bucket_ridxs: dict[tuple[int, bool, tuple[int, ...]], list[int]] = {}
-            bucket_order: list[tuple[int, bool, tuple[int, ...]]] = []
+            # Group participating stitched rows onto `(scan_page, spread_slot, is_recto, target_cols)` buckets
+            bucket_ridxs: dict[tuple[int, int, bool, tuple[int, ...]], list[int]] = {}
+            bucket_order: list[tuple[int, int, bool, tuple[int, ...]]] = []
             for st_ri in part_stitched_rows:
                 cr_obj = rows_by_idx.get(st_ri)
                 if cr_obj is None:
                     all_rows_covered = False
                     continue
-                if verso_cols:
-                    v_sp = int(cr_obj.get("source_scan_page") or default_sp)
-                    v_ri = int(cr_obj.get("source_row_index", st_ri))
-                    bkey = (v_sp, False, tuple(verso_cols))
-                    if bkey not in bucket_ridxs:
-                        bucket_ridxs[bkey] = []
-                        bucket_order.append(bkey)
-                    bucket_ridxs[bkey].append(v_ri)
-                if recto_cols:
-                    r_sp_raw = cr_obj.get("recto_source_scan_page")
-                    r_ri_raw = cr_obj.get("recto_source_row_index")
-                    if r_sp_raw is not None and r_ri_raw is not None:
-                        bkey_r = (int(r_sp_raw), True, tuple(recto_cols))
-                        if bkey_r not in bucket_ridxs:
-                            bucket_ridxs[bkey_r] = []
-                            bucket_order.append(bkey_r)
-                        bucket_ridxs[bkey_r].append(int(r_ri_raw))
+                for slot_i, half_s in half_group_order:
+                    t_cols_list = half_col_groups[(slot_i, half_s)]
+                    rep_col = (
+                        cols[t_cols_list[0]]
+                        if (t_cols_list and 0 <= t_cols_list[0] < len(cols))
+                        else {"spread_slot": slot_i, "spread_half": half_s}
+                    )
+                    c_sp, c_ri = resolve_cell_provenance(
+                        cr_obj,
+                        rep_col,
+                        default_scan_pages=tbl_scans,
+                    )
+                    if c_sp is not None and c_ri is not None:
+                        bkey = (int(c_sp), slot_i, half_s == "recto", tuple(t_cols_list))
+                        if bkey not in bucket_ridxs:
+                            bucket_ridxs[bkey] = []
+                            bucket_order.append(bkey)
+                        bucket_ridxs[bkey].append(int(c_ri))
                     else:
                         all_rows_covered = False
 
             plans: list[dict[str, Any]] = []
             plan_is_recto: list[bool] = []
             missing_plan = False
-            sum_verso_sp = int(r_obj.get("source_scan_page") or default_sp)
-            sum_verso_ri = int(r_obj.get("source_row_index", chk.row_index))
-            sum_recto_sp = (
-                int(r_obj["recto_source_scan_page"])
-                if r_obj.get("recto_source_scan_page") is not None
-                else None
-            )
-            sum_recto_ri = (
-                int(r_obj["recto_source_row_index"])
-                if r_obj.get("recto_source_row_index") is not None
-                else None
-            )
 
-            for r_sp, is_r, t_cols_tup in bucket_order:
+            for r_sp, slot_i, is_r, t_cols_tup in bucket_order:
                 prec = rec_by_scan.get(r_sp)
                 if prec is None:
                     missing_plan = True
                     break
-                clusters = _cluster_local_row_indices(bucket_ridxs[(r_sp, is_r, t_cols_tup)], prec)
+                rep_col_sum = (
+                    cols[t_cols_tup[0]]
+                    if (t_cols_tup and 0 <= t_cols_tup[0] < len(cols))
+                    else {"spread_slot": slot_i, "spread_half": "recto" if is_r else "verso"}
+                )
+                sum_sp, sum_ri = resolve_cell_provenance(
+                    r_obj,
+                    rep_col_sum,
+                    default_scan_pages=tbl_scans,
+                )
+                clusters = _cluster_local_row_indices(
+                    bucket_ridxs[(r_sp, slot_i, is_r, t_cols_tup)],
+                    prec,
+                )
                 for cl_ridxs in clusters:
                     anchor_ri = cl_ridxs[0]
-                    if is_r and sum_recto_sp == r_sp and sum_recto_ri in cl_ridxs:
-                        anchor_ri = int(sum_recto_ri)
-                    elif (not is_r) and sum_verso_sp == r_sp and sum_verso_ri in cl_ridxs:
-                        anchor_ri = sum_verso_ri
+                    if sum_sp == r_sp and sum_ri is not None and int(sum_ri) in cl_ridxs:
+                        anchor_ri = int(sum_ri)
                     pl = _build_half_crop_plan(
                         ia_id=ia_id,
                         chk=chk,
@@ -2219,12 +2602,15 @@ def _verify_errata_with_zoomed_crops(
                         scans_dir=scans_dir,
                         pages_dir=pages_dir,
                         explicit_local_ridxs=cl_ridxs,
+                        spread_slot=slot_i,
+                        tbl_scans=tbl_scans,
                     )
                     if pl is None:
                         missing_plan = True
                         break
                     pl["col_sig"] = _errata_col_sig(pl["pos_list"], pl["local_col_indices"])
                     pl["is_recto_target"] = is_r
+                    pl["spread_slot"] = slot_i
                     plans.append(pl)
                     plan_is_recto.append(is_r)
                 if missing_plan:
@@ -2252,9 +2638,7 @@ def _verify_errata_with_zoomed_crops(
         for sp in sorted(dirty_pages):
             prec = rec_by_scan.get(sp)
             if prec is not None:
-                (pages_dir / f"n{sp:04d}.json").write_text(
-                    json.dumps(prec, indent=2, ensure_ascii=False), encoding="utf-8"
-                )
+                _atomic_write_json(pages_dir / f"n{sp:04d}.json", prec)
         return
 
     ember_cache: dict[tuple[Any, ...], tuple[Any, CropSpec, dict[str, Any] | None, str]] = {}
@@ -2276,12 +2660,25 @@ def _verify_errata_with_zoomed_crops(
                 page_locks[sp] = lk
             return lk
 
-    def _append_crop_once(prec: dict[str, Any], spec_dict: dict[str, Any]) -> None:
-        crops_list = (prec.get("image_provenance") or {}).setdefault("crops", [])
-        cid = spec_dict.get("crop_id")
-        csha = spec_dict.get("crop_image_sha256")
-        if not any(c.get("crop_id") == cid and c.get("crop_image_sha256") == csha for c in crops_list):
-            crops_list.append(spec_dict)
+    def _record_crop_spend_once(
+        prec: dict[str, Any],
+        r_sp: int,
+        call_tag: str,
+        spec_dict: dict[str, Any],
+        cost_usd: float,
+    ) -> None:
+        """Persist `cost_usd` & `crops` immediately and idempotently (no loss or double-count on resume)."""
+        tagged_spec = dict(spec_dict)
+        tagged_spec["call_tag"] = call_tag
+        with commit_lock, _get_page_lock(r_sp):
+            img_prov = prec.setdefault("image_provenance", {})
+            crops_list = img_prov.setdefault("crops", [])
+            already_billed = any(c.get("call_tag") == call_tag for c in crops_list)
+            if not already_billed:
+                crops_list.append(tagged_spec)
+                prec["cost_usd"] = round(float(prec.get("cost_usd", 0.0)) + float(cost_usd), 6)
+                _atomic_write_json(pages_dir / f"n{r_sp:04d}.json", prec)
+        _mark_dirty(r_sp)
 
     def _current_failed_check(
         tbl_records: list[dict[str, Any]],
@@ -2332,6 +2729,7 @@ def _verify_errata_with_zoomed_crops(
             base_reps = [reconcile_table(t) for t in base_tables]
             base_failed = sum(r.failed for r in base_reps)
             base_wm = sum(len(r.width_mismatches) for r in base_reps)
+            base_ill = sum(len(r.illegible_cells) for r in base_reps)
 
             cand_records = json.loads(json.dumps(tbl_records))
             cand_by_sp = {int(r["scan_page"]): r for r in cand_records}
@@ -2349,12 +2747,14 @@ def _verify_errata_with_zoomed_crops(
                     if cr and 0 <= lci < len(cr.get("cells") or []):
                         cr["cells"][lci] = new_val
 
-            # Never regress single-page self-contained checks either
+            # Never regress single-page self-contained checks or introduce [illegible] regressions
             for r_sp in affected_sps:
                 base_p_rep = reconcile_table(rec_by_scan[r_sp]["extraction"])
                 cand_p_rep = reconcile_table(cand_by_sp[r_sp]["extraction"])
-                if cand_p_rep.failed > base_p_rep.failed or len(cand_p_rep.width_mismatches) > len(
-                    base_p_rep.width_mismatches
+                if (
+                    cand_p_rep.failed > base_p_rep.failed
+                    or len(cand_p_rep.width_mismatches) > len(base_p_rep.width_mismatches)
+                    or len(cand_p_rep.illegible_cells) > len(base_p_rep.illegible_cells)
                 ):
                     return False
 
@@ -2364,7 +2764,8 @@ def _verify_errata_with_zoomed_crops(
             cand_reps = [reconcile_table(t) for t in cand_tables]
             cand_failed = sum(r.failed for r in cand_reps)
             cand_wm = sum(len(r.width_mismatches) for r in cand_reps)
-            if cand_failed >= base_failed or cand_wm > base_wm:
+            cand_ill = sum(len(r.illegible_cells) for r in cand_reps)
+            if cand_failed >= base_failed or cand_wm > base_wm or cand_ill > base_ill:
                 return False
 
             # Strictly improves assembled stitched table reconciliation -> commit to live records!
@@ -2390,9 +2791,7 @@ def _verify_errata_with_zoomed_crops(
                     )
                     if tier_tag and tier_tag not in (p_rec.get("tiers_used") or []):
                         p_rec.setdefault("tiers_used", []).append(tier_tag)
-                    (pages_dir / f"n{r_sp:04d}.json").write_text(
-                        json.dumps(p_rec, indent=2, ensure_ascii=False), encoding="utf-8"
-                    )
+                    _atomic_write_json(pages_dir / f"n{r_sp:04d}.json", p_rec)
                 _mark_dirty(r_sp)
             return True
 
@@ -2458,14 +2857,21 @@ def _verify_errata_with_zoomed_crops(
                             out_dir=crops_dir,
                             crop_id_prefix=f"n{r_sp:04d}_errata_{chk.rule}_r{s_ri}_{col_sig}",
                         )
-                        found_disk, cached_tbl, cached_model = (
-                            (False, None, "")
+                        found_disk, cached_tbl, cached_model, cached_cost, cached_cspec = (
+                            (False, None, "", 0.0, None)
                             if overwrite
-                            else _load_cached_raw_extraction(raw_dir, r_sp, e_tag, schema)
+                            else _load_cached_raw_extraction_with_cost(raw_dir, r_sp, e_tag, schema)
                         )
                         if found_disk:
                             e_tbl = cached_tbl
                             e_model = cached_model or ember.model
+                            _record_crop_spend_once(
+                                prec,
+                                r_sp,
+                                e_tag,
+                                cached_cspec or spec.to_dict(),
+                                cached_cost,
+                            )
                         else:
                             res_e = ember.extract_pil_image(
                                 crop_im,
@@ -2474,13 +2880,17 @@ def _verify_errata_with_zoomed_crops(
                                 json_schema=schema,
                                 schema_name="census_table_v1",
                             )
-                            _save_raw_payload(raw_dir, r_sp, e_tag, res_e, crop_prov)
-                            with commit_lock, _get_page_lock(r_sp):
-                                _append_crop_once(prec, spec.to_dict())
-                                prec["cost_usd"] = round(
-                                    float(prec.get("cost_usd", 0.0)) + res_e.cost_usd, 6
-                                )
-                            _mark_dirty(r_sp)
+                            spec_d = spec.to_dict()
+                            _save_raw_payload(
+                                raw_dir,
+                                r_sp,
+                                e_tag,
+                                res_e,
+                                crop_prov,
+                                overwrite=overwrite,
+                                crop_spec=spec_d,
+                            )
+                            _record_crop_spend_once(prec, r_sp, e_tag, spec_d, res_e.cost_usd)
                             e_tbl = None
                             if res_e.parsed_json:
                                 e_tbl, _ = validate_and_coerce_extraction(res_e.parsed_json, schema)
@@ -2525,6 +2935,15 @@ def _verify_errata_with_zoomed_crops(
             if _current_failed_check(tbl_records, default_sp, chk_sig)[0] is None:
                 return
 
+            # On 1-bit JBIG2 PDFs (`jbig2_detected=True`), Stage B cannot promote confirmed print
+            # errata; only run Stage B on tight healable items (<= 4 target cells), skipping wide sums.
+            total_target_cells = sum(
+                len(pl["target_local_ridxs"]) * len(pl["local_col_indices"])
+                for pl in plans
+            )
+            if is_jbig2_vol and total_target_cells > 4:
+                return
+
             # Stage B: Independent cross-family blind witness (Flash / Helium / Hydrogen / Qwen).
             # Runs both to rescue cells where Ember repeated its 1-digit bias AND to corroborate print errors.
             ind_agreed_all = True
@@ -2545,10 +2964,10 @@ def _verify_errata_with_zoomed_crops(
                     if ckey in ind_cache:
                         i_tbl, ind_model_name = ind_cache[ckey]
                     else:
-                        found_disk, cached_tbl, cached_model = (
-                            (False, None, "")
+                        found_disk, cached_tbl, cached_model, cached_cost, cached_cspec = (
+                            (False, None, "", 0.0, None)
                             if overwrite
-                            else _load_cached_raw_extraction(raw_dir, r_sp, ind_tag, schema)
+                            else _load_cached_raw_extraction_with_cost(raw_dir, r_sp, ind_tag, schema)
                         )
                         if found_disk:
                             i_tbl = cached_tbl
@@ -2556,6 +2975,13 @@ def _verify_errata_with_zoomed_crops(
                                 qwen.model
                                 if qwen is not None
                                 else (gemini.model if gemini is not None else resolved_backup)
+                            )
+                            _record_crop_spend_once(
+                                prec,
+                                r_sp,
+                                ind_tag,
+                                cached_cspec or spec.to_dict(),
+                                cached_cost,
                             )
                         else:
                             if qwen is not None:
@@ -2570,13 +2996,17 @@ def _verify_errata_with_zoomed_crops(
                                     user_prompt=crop_prompt,
                                     json_schema=schema,
                                 )
-                            _save_raw_payload(raw_dir, r_sp, ind_tag, res_ind, crop_prov)
-                            with commit_lock, _get_page_lock(r_sp):
-                                _append_crop_once(prec, spec.to_dict())
-                                prec["cost_usd"] = round(
-                                    float(prec.get("cost_usd", 0.0)) + res_ind.cost_usd, 6
-                                )
-                            _mark_dirty(r_sp)
+                            spec_d = spec.to_dict()
+                            _save_raw_payload(
+                                raw_dir,
+                                r_sp,
+                                ind_tag,
+                                res_ind,
+                                crop_prov,
+                                overwrite=overwrite,
+                                crop_spec=spec_d,
+                            )
+                            _record_crop_spend_once(prec, r_sp, ind_tag, spec_d, res_ind.cost_usd)
                             i_tbl = None
                             if res_ind.parsed_json:
                                 i_tbl, _ = validate_and_coerce_extraction(res_ind.parsed_json, schema)
@@ -2634,9 +3064,13 @@ def _verify_errata_with_zoomed_crops(
             primary_pl, primary_spec, _, e_model_name, _, _ = ember_evals[0]
             if chk.col_indices and len(ember_evals) > 1:
                 c0 = chk.col_indices[0]
+                want_slot = int(cols[c0].get("spread_slot", 0) or 0) if 0 <= c0 < len(cols) else 0
                 want_recto = 0 <= c0 < len(cols) and cols[c0].get("spread_half") == "recto"
                 for idx_e, (e_pl, e_spec, _, em, _, _) in enumerate(ember_evals):
-                    if bool(plan_is_recto[idx_e]) == want_recto:
+                    if (
+                        int(e_pl.get("spread_slot", 0) or 0) == want_slot
+                        and bool(plan_is_recto[idx_e]) == want_recto
+                    ):
                         primary_pl, primary_spec, e_model_name = e_pl, e_spec, em
                         break
 
@@ -2648,14 +3082,8 @@ def _verify_errata_with_zoomed_crops(
             # On 1-bit JBIG2 PDFs (`jbig2_detected=True`), lossy bi-tonal stencils & stray specks
             # (`49,909 -> 49,900`, `l 42,770 -> 142,770`) corrupt the bitmap seen by all OCR models;
             # keep unhealed JBIG2 discrepancies in `verification_queue.csv` rather than blaming the printer.
-            meta_path = pages_dir.parent / "volume_metadata.json"
-            if meta_path.is_file():
-                try:
-                    vm = json.loads(meta_path.read_text(encoding="utf-8"))
-                    if bool((vm.get("source") or {}).get("jbig2_detected")):
-                        return
-                except (OSError, ValueError):
-                    pass
+            if is_jbig2_vol:
+                return
 
             err_row = _format_erratum_row_label(r_obj, chk.row_label)
             col_hdr = _format_erratum_col_header(cols, chk.col_indices)
@@ -2720,9 +3148,7 @@ def _verify_errata_with_zoomed_crops(
                 prec = rec_by_scan.get(sp)
                 if prec is not None:
                     with _get_page_lock(sp):
-                        (pages_dir / f"n{sp:04d}.json").write_text(
-                            json.dumps(prec, indent=2, ensure_ascii=False), encoding="utf-8"
-                        )
+                        _atomic_write_json(pages_dir / f"n{sp:04d}.json", prec)
             if qwen is not None:
                 qwen.__exit__(None, None, None)
             if gemini is not None:
@@ -2759,68 +3185,206 @@ def extract_volume(
 
     meta_cache = out_dir / "volume_metadata.json"
     scandata_cache = out_dir / "scandata.json"
+    max_w = max(1, workers)
+    page_numbers = list(range(start_page, end_page + 1))
     page_scans: list[PageScan] = []
+
     if pdf_path is not None:
+        if start_page < 1 or end_page < start_page:
+            raise ValueError(f"Local PDF page range must be 1-based (start<=end), got {start_page}..{end_page}")
         from openindica_census.pdf_client import LocalPDFClient
 
         pdf_client = LocalPDFClient(pdf_path, doc_id=ia_id, source_url=source_url)
         if overwrite or not meta_cache.exists():
             vmeta = pdf_client.build_volume_custodial_metadata()
-            meta_cache.write_text(json.dumps(vmeta, indent=2, ensure_ascii=False), encoding="utf-8")
-        for p in range(start_page, end_page + 1):
-            page_scans.append(pdf_client.render_page_image(scan_page=p, dest_dir=scans_dir, width=2000))
+            _atomic_write_json(meta_cache, vmeta)
+        if max_w == 1 or len(page_numbers) <= 1:
+            page_scans = [
+                pdf_client.render_page_image(
+                    scan_page=p,
+                    dest_dir=scans_dir,
+                    width=2000,
+                    overwrite=overwrite,
+                )
+                for p in page_numbers
+            ]
+        else:
+            scans_by_p: dict[int, PageScan] = {}
+            with ThreadPoolExecutor(max_workers=max_w) as prep_ex:
+                futs_prep = {
+                    prep_ex.submit(
+                        pdf_client.render_page_image,
+                        scan_page=p,
+                        dest_dir=scans_dir,
+                        width=2000,
+                        overwrite=overwrite,
+                    ): p
+                    for p in page_numbers
+                }
+                for fut in as_completed(futs_prep):
+                    sc = fut.result()
+                    scans_by_p[sc.scan_page] = sc
+            page_scans = [scans_by_p[p] for p in page_numbers]
     else:
+        if end_page < start_page:
+            raise ValueError(f"IA page range must satisfy start<=end, got {start_page}..{end_page}")
+        sdata: dict[Any, Any] | None = None
         with IAClient() as ia:
             if overwrite or not meta_cache.exists():
-                try:
+                with contextlib.suppress(httpx.HTTPError, OSError, ValueError):
                     vmeta = ia.fetch_volume_custodial_metadata(ia_id)
-                    meta_cache.write_text(json.dumps(vmeta, indent=2, ensure_ascii=False), encoding="utf-8")
-                except (httpx.HTTPError, OSError, ValueError):
-                    pass
+                    _atomic_write_json(meta_cache, vmeta)
             if overwrite or not scandata_cache.exists():
-                try:
-                    sdata = ia.get_scandata(ia_id)
-                    scandata_cache.write_text(json.dumps(sdata, indent=2, ensure_ascii=False), encoding="utf-8")
-                except (httpx.HTTPError, OSError, ValueError):
-                    pass
-            for p in range(start_page, end_page + 1):
-                page_scans.append(ia.fetch_page_image(ia_id=ia_id, scan_page=p, dest_dir=scans_dir, width=2000))
+                with contextlib.suppress(httpx.HTTPError, OSError, ValueError):
+                    fetched_sd = ia.get_scandata(ia_id)
+                    if fetched_sd:
+                        sdata = fetched_sd
+                        _atomic_write_json(scandata_cache, fetched_sd)
+            if sdata is None and scandata_cache.is_file():
+                with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+                    loaded_sd = json.loads(scandata_cache.read_text(encoding="utf-8"))
+                    if isinstance(loaded_sd, dict):
+                        sdata = loaded_sd
+
+            for p in page_numbers:
+                validate_ia_scan_page_bounds(ia_id, p, sdata)
+
+            if max_w == 1 or len(page_numbers) <= 1:
+                page_scans = [
+                    ia.fetch_page_image(
+                        ia_id=ia_id,
+                        scan_page=p,
+                        dest_dir=scans_dir,
+                        width=2000,
+                        overwrite=overwrite,
+                        scandata=sdata,
+                    )
+                    for p in page_numbers
+                ]
+            else:
+                scans_by_p_ia: dict[int, PageScan] = {}
+                with ThreadPoolExecutor(max_workers=max_w) as prep_ex:
+                    futs_prep = {
+                        prep_ex.submit(
+                            ia.fetch_page_image,
+                            ia_id=ia_id,
+                            scan_page=p,
+                            dest_dir=scans_dir,
+                            width=2000,
+                            overwrite=overwrite,
+                            scandata=sdata,
+                        ): p
+                        for p in page_numbers
+                    }
+                    for fut in as_completed(futs_prep):
+                        sc = fut.result()
+                        scans_by_p_ia[sc.scan_page] = sc
+                page_scans = [scans_by_p_ia[p] for p in page_numbers]
+
+    # Lazily create shared thread-safe HTTP clients across worker threads (avoiding 1 socket pool per page)
+    client_lock = threading.Lock()
+    shared_ember_box: list[MuseEmberClient] = []
+    shared_paddle_box: list[PaddleOCRClient] = []
+    shared_backups: dict[str, Any] = {}
+
+    class _LazyEmberProxy:
+        def _get(self) -> MuseEmberClient:
+            with client_lock:
+                if not shared_ember_box:
+                    shared_ember_box.append(MuseEmberClient())
+                return shared_ember_box[0]
+
+        @property
+        def model(self) -> str:
+            return self._get().model
+
+        def extract_image(self, *args: Any, **kwargs: Any) -> ExtractionResult:
+            return self._get().extract_image(*args, **kwargs)
+
+        def extract_pil_image(self, *args: Any, **kwargs: Any) -> ExtractionResult:
+            return self._get().extract_pil_image(*args, **kwargs)
+
+    class _LazyPaddleProxy:
+        def _get(self) -> PaddleOCRClient:
+            with client_lock:
+                if not shared_paddle_box:
+                    shared_paddle_box.append(PaddleOCRClient())
+                return shared_paddle_box[0]
+
+        def analyze_page(self, *args: Any, **kwargs: Any) -> PaddlePageResult:
+            return self._get().analyze_page(*args, **kwargs)
+
+    def _get_shared_backup(kind: str) -> Any:
+        with client_lock:
+            if kind not in shared_backups:
+                if kind == "flash":
+                    shared_backups[kind] = GeminiFlashClient(thinking_level="low")
+                elif kind == "helium":
+                    shared_backups[kind] = GeminiHeliumClient(thinking_level="low")
+                elif kind == "hydrogen":
+                    shared_backups[kind] = GeminiHydrogenClient(thinking_level="low")
+                elif kind == "qwen-flash":
+                    shared_backups[kind] = QwenFlashClient()
+                elif kind == "qwen":
+                    shared_backups[kind] = QwenMaxClient()
+            return shared_backups.get(kind)
+
+    lazy_ember: Any = _LazyEmberProxy()
+    lazy_paddle: Any = _LazyPaddleProxy() if (enable_paddle and _has_paddle_credentials_or_mock()) else None
 
     page_records: dict[int, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {
-            ex.submit(
-                _process_single_page,
-                scan,
-                pages_dir / f"n{scan.scan_page:04d}.json",
-                scans_dir,
-                raw_dir,
-                crops_dir,
-                paddle_dir,
-                schema,
-                enable_band_split=enable_band_split,
-                enable_qwen_escalation=enable_qwen_escalation,
-                backup_model=resolved_backup,
-                enable_paddle=enable_paddle,
-                enable_gutter_recovery=enable_gutter_recovery,
-                enable_surgical_row_crops=enable_surgical_row_crops,
-                overwrite=overwrite,
-            ): scan.scan_page
-            for scan in page_scans
-        }
-        for fut in as_completed(futs):
-            rec = fut.result()
-            page_records[int(rec["scan_page"])] = rec
+    try:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            futs = {
+                ex.submit(
+                    _process_single_page,
+                    scan,
+                    pages_dir / f"n{scan.scan_page:04d}.json",
+                    scans_dir,
+                    raw_dir,
+                    crops_dir,
+                    paddle_dir,
+                    schema,
+                    enable_band_split=enable_band_split,
+                    enable_qwen_escalation=enable_qwen_escalation,
+                    backup_model=resolved_backup,
+                    enable_paddle=enable_paddle,
+                    enable_gutter_recovery=enable_gutter_recovery,
+                    enable_surgical_row_crops=enable_surgical_row_crops,
+                    overwrite=overwrite,
+                    ember_client=lazy_ember,
+                    paddle_client=lazy_paddle,
+                    backup_client_getter=_get_shared_backup,
+                ): scan.scan_page
+                for scan in page_scans
+            }
+            for fut in as_completed(futs):
+                rec = fut.result()
+                page_records[int(rec["scan_page"])] = rec
 
-    ordered_records = [page_records[p] for p in sorted(page_records)]
-    _retry_mismatched_spreads(
-        ordered_records,
-        scans_dir=scans_dir,
-        pages_dir=pages_dir,
-        raw_dir=raw_dir,
-        crops_dir=crops_dir,
-        schema=schema,
-    )
+        ordered_records = [page_records[p] for p in sorted(page_records)]
+        _retry_mismatched_spreads(
+            ordered_records,
+            scans_dir=scans_dir,
+            pages_dir=pages_dir,
+            raw_dir=raw_dir,
+            crops_dir=crops_dir,
+            schema=schema,
+            ember_client=lazy_ember,
+            overwrite=overwrite,
+        )
+    finally:
+        for cli in (*shared_ember_box, *shared_paddle_box, *shared_backups.values()):
+            close_fn = getattr(cli, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            else:
+                exit_fn = getattr(cli, "__exit__", None)
+                if callable(exit_fn):
+                    with contextlib.suppress(Exception):
+                        exit_fn(None, None, None)
+
     _verify_errata_with_zoomed_crops(
         ia_id=ia_id,
         ordered_records=ordered_records,
@@ -2844,14 +3408,20 @@ def _load_stage1_records(
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for p in sorted(pages_dir.glob("n*.json")):
-        rec = json.loads(p.read_text(encoding="utf-8"))
-        sp = int(rec.get("scan_page", 0))
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Skipping unreadable Stage-1 page checkpoint %s: %s", p, exc)
+            continue
+        if not isinstance(rec, dict) or rec.get("scan_page") is None:
+            continue
+        sp = int(rec["scan_page"])
         if start_page is not None and sp < start_page:
             continue
         if end_page is not None and sp > end_page:
             continue
         records.append(rec)
-    records.sort(key=lambda r: int(r.get("scan_page", 0)))
+    records.sort(key=lambda r: int(r["scan_page"]))
     return records
 
 
@@ -2886,7 +3456,7 @@ def _remap_errata_to_assembled_tables(
             table_meta_by_scan[int(sp)] = (tid, cols)
         for r_pos, r in enumerate(tbl.get("rows") or []):
             r_idx = int(r.get("row_index", r_pos))
-            r_sp = int(r.get("source_scan_page") or p_first)
+            r_sp = _pick_scan_page(r.get("source_scan_page"), p_first)
             src_ri = int(r.get("source_row_index", r_idx))
             by_scan_src[(r_sp, src_ri)] = (tid, r_idx, r, cols)
             norm_lbl = normalize_row_label(str(r.get("row_label") or ""))
@@ -2902,6 +3472,23 @@ def _remap_errata_to_assembled_tables(
                 by_scan_src.setdefault((recto_sp, recto_ri), (tid, r_idx, r, cols))
                 if norm_lbl:
                     by_scan_label.setdefault((recto_sp, norm_lbl), (tid, r_idx, r, cols))
+            spread_srcs = r.get("spread_sources")
+            if isinstance(spread_srcs, dict):
+                for slot_info in spread_srcs.values():
+                    if not isinstance(slot_info, dict):
+                        continue
+                    for sp_key, ri_key in (
+                        ("verso_scan_page", "verso_row_index"),
+                        ("recto_scan_page", "recto_row_index"),
+                    ):
+                        s_sp = slot_info.get(sp_key)
+                        s_ri = slot_info.get(ri_key)
+                        if s_sp is not None:
+                            s_sp_i = int(s_sp)
+                            s_ri_i = int(s_ri) if s_ri is not None else src_ri
+                            by_scan_src.setdefault((s_sp_i, s_ri_i), (tid, r_idx, r, cols))
+                            if norm_lbl:
+                                by_scan_label.setdefault((s_sp_i, norm_lbl), (tid, r_idx, r, cols))
 
     remapped: list[dict[str, Any]] = []
     for raw_e in raw_errata:

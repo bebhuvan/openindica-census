@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -20,6 +21,27 @@ _NON_TABLE_CLASSES = frozenset(
     {"blank_or_library_slip", "prose_only", "front_matter_toc_or_map"}
 )
 _ANCHOR_ROW_TYPES = frozenset({"subtotal", "total", "grand_total"})
+_STRICT_ROMAN_RE = re.compile(
+    r"^m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$",
+    re.IGNORECASE,
+)
+_ROMAN_VALS = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+_TRU_REF_HEADER_RE = re.compile(
+    r"\btotal\b.*\brural\b.*\burban\b|\bt\s*/\s*r\s*/\s*u\b",
+    re.IGNORECASE,
+)
+_SERIAL_REF_HEADER_RE = re.compile(
+    r"^(?:(?:sl|sr|s)\.?\s*no\.?|serial\s*(?:no\.?|number)?|(?:l\.?\s*c\.?|location\s+code)\s*(?:no\.?|number)?)$",
+    re.IGNORECASE,
+)
+_LABEL_REF_HEADER_RE = re.compile(
+    r"\b(?:name\s+of\s+(?:village|town|district|state|tehsil|taluk)|"
+    r"state\s*/\s*district|country\s*/\s*state|district\s*/\s*tehsil|village\s*/\s*town|unit)\b",
+    re.IGNORECASE,
+)
+_UA_HEADER_RE = re.compile(r"\b(?:urban\s+agglomeration|u\.?\s*a\.?)\b", re.IGNORECASE)
+_UA_COMP_PREFIX_RE = re.compile(r"^\(\s*([a-zivx]{1,4})\s*\)\s+\S", re.IGNORECASE)
+_SECTOR_SUFFIX_RE = re.compile(r"(?:[\s.…—–\-]+)(?:total|rural|urban|[tru])$", re.IGNORECASE)
 
 
 def normalize_row_label(label: str) -> str:
@@ -391,15 +413,80 @@ def merge_band_tables(
     return merged
 
 
-def _parse_int_token(val: Any) -> int | None:
-    s = str(val or "").strip().strip("().[] ")
-    if not s or not s.isdigit():
+def _roman_to_int(token: str) -> int | None:
+    s = token.strip().lower()
+    if not s or not _STRICT_ROMAN_RE.fullmatch(s):
         return None
-    return int(s)
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        val = _ROMAN_VALS[ch]
+        if val < prev:
+            total -= val
+        else:
+            total += val
+            prev = val
+    return total if total > 0 else None
+
+
+def _parse_int_token(val: Any) -> int | None:
+    s = str(val or "").strip()
+    if not s:
+        return None
+    s = re.sub(r"^(?:page|p\.?)\s*", "", s, flags=re.IGNORECASE).strip()
+    s = s.strip("().[] \t")
+    s = re.sub(r"^(?:page|p\.?)\s*", "", s, flags=re.IGNORECASE).strip("().[] \t")
+    if not s:
+        return None
+    if s.isdigit():
+        num = int(s)
+        return num if num > 0 else None
+    return _roman_to_int(s)
+
+
+def _is_reference_col(col: dict[str, Any]) -> tuple[bool, str]:
+    """Return `(is_ref, kind)` for repeated reference/guide columns (`printed_col_num <= 3`)."""
+    pnum = _parse_int_token(col.get("printed_col_num"))
+    if pnum is None or pnum > 3:
+        return False, ""
+    hdr = " ".join(
+        _norm_header_seg(h) for h in (col.get("header_path") or []) if _norm_header_seg(h)
+    )
+    if _TRU_REF_HEADER_RE.search(hdr):
+        return True, "tru"
+    if _SERIAL_REF_HEADER_RE.match(hdr):
+        return True, "serial"
+    if _LABEL_REF_HEADER_RE.search(hdr):
+        return True, "label"
+    if pnum == 3 and "census year" in hdr:
+        return True, "year"
+    return False, ""
+
+
+def _trailing_reference_col_start(cols: list[dict[str, Any]]) -> int:
+    """Return start index of trailing right-margin repeated reference columns (`pnum <= 3` after `>= 5`)."""
+    if len(cols) < 2:
+        return len(cols)
+    cut = len(cols)
+    while cut > 1:
+        is_ref, _ = _is_reference_col(cols[cut - 1])
+        if not is_ref:
+            break
+        prev_nums = [
+            n
+            for c in cols[: cut - 1]
+            if (n := _parse_int_token(c.get("printed_col_num"))) is not None
+        ]
+        if not prev_nums or max(prev_nums) < 5:
+            break
+        cut -= 1
+    return cut
 
 
 def _first_printed_col_num(table: dict[str, Any]) -> int | None:
-    for col in table.get("columns") or []:
+    cols = table.get("columns") or []
+    active = cols[: _trailing_reference_col_start(cols)]
+    for col in active:
         n = _parse_int_token(col.get("printed_col_num"))
         if n is not None:
             return n
@@ -407,7 +494,9 @@ def _first_printed_col_num(table: dict[str, Any]) -> int | None:
 
 
 def _last_printed_col_num(table: dict[str, Any]) -> int | None:
-    for col in reversed(table.get("columns") or []):
+    cols = table.get("columns") or []
+    active = cols[: _trailing_reference_col_start(cols)]
+    for col in reversed(active):
         n = _parse_int_token(col.get("printed_col_num"))
         if n is not None:
             return n
@@ -510,6 +599,29 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
     if v_last_col is not None and r_first_col is not None and r_first_col <= v_last_col:
         return False
     page_continues = vp is not None and rp is not None and vp % 2 == 0 and rp == vp + 1
+
+    # Guard against pairing a headerless vertical continuation page (e.g. rotated 1971 broadsheets
+    # n0034 -> n0035) as a horizontal facing spread when the VLM mis-tagged it `recto_right` and the
+    # two pages cover disjoint geographic entities under the same vertical column width.
+    if (
+        not col_continues
+        and _is_headerless_continuation_cols(r_cols)
+        and can_continue_vertically(verso, recto)
+    ):
+        v_ents = {
+            e
+            for row in v_data
+            if (e := _clean_entity_name_for_chain(row))
+        }
+        r_ents = {
+            e
+            for row in r_data
+            if (e := _clean_entity_name_for_chain(row))
+        }
+        if len(v_ents) >= 3 and len(r_ents) >= 3:
+            overlap = len(v_ents & r_ents) / min(len(v_ents), len(r_ents))
+            if overlap < 0.25:
+                return False
 
     # Multi-spread wide tables (e.g., 55-col No. II.A/II.B where spread 2's verso starts at col 29,
     # or 1981 PCA where right-margin guide labels repeat State names on every 3rd recto row)
@@ -751,6 +863,28 @@ def _align_verso_recto_data(
 
     v_anc = [i for i, r in enumerate(v_data) if r.get("row_type") in _ANCHOR_ROW_TYPES]
     r_anc = [i for i, r in enumerate(r_data) if r.get("row_type") in _ANCHOR_ROW_TYPES]
+
+    # Check spine-populated 1-to-1 alignment first when auxiliary left-only rows (e.g. 1961 `(a)` area rows)
+    # leave trailing gutter-facing verso columns blank while recto has the exact populated row count.
+    if len(v_data) > len(r_data):
+        max_v_cells = max((len(r.get("cells") or []) for r in v_data), default=0)
+        tail_w = min(3, max(1, max_v_cells - 1))
+        if max_v_cells >= 2:
+            gutter_active = [
+                i
+                for i, r in enumerate(v_data)
+                if any(str(c).strip() for c in (r.get("cells") or [])[max_v_cells - tail_w :])
+            ]
+            if len(gutter_active) == len(r_data) and (
+                not v_anc
+                or not r_anc
+                or [gutter_active[ra] for ra in r_anc if ra < len(gutter_active)] == v_anc
+            ):
+                aligned_g: list[dict[str, Any] | None] = [None] * len(v_data)
+                for r_pos, v_pos in enumerate(gutter_active):
+                    aligned_g[v_pos] = r_data[r_pos]
+                return aligned_g
+
     used_pseudo = False
     if not r_anc and v_anc:
         r_anc = _infer_recto_pseudo_anchors_from_slashes(r_data)
@@ -758,23 +892,6 @@ def _align_verso_recto_data(
 
     anchor_pairs = _align_anchors_dp(v_anc, r_anc, len(v_data), len(r_data), v_data, r_data)
     if not anchor_pairs:
-        # Check spine-populated 1-to-1 alignment when auxiliary left-only rows (e.g. 1961 `(a)` area rows)
-        # leave trailing gutter-facing verso columns blank while recto has the exact populated row count.
-        if len(v_data) > len(r_data):
-            max_v_cells = max((len(r.get("cells") or []) for r in v_data), default=0)
-            tail_w = min(3, max(1, max_v_cells - 1))
-            if max_v_cells >= 2:
-                gutter_active = [
-                    i
-                    for i, r in enumerate(v_data)
-                    if any(str(c).strip() for c in (r.get("cells") or [])[max_v_cells - tail_w :])
-                ]
-                if len(gutter_active) == len(r_data):
-                    aligned_g: list[dict[str, Any] | None] = [None] * len(v_data)
-                    for r_pos, v_pos in enumerate(gutter_active):
-                        aligned_g[v_pos] = r_data[r_pos]
-                    return aligned_g
-
         warnings.append(
             f"Facing spread row-count mismatch: verso has {len(v_data)} data/total rows, "
             f"recto has {len(r_data)}; no summary anchors aligned, padded missing rows."
@@ -835,14 +952,21 @@ def _repair_gutter_straddled_headers(
             and _norm_header_seg((rc.get("header_path") or [""])[0]) == r0_top_norm
         }
         # Case 1: Trailing verso columns missing their top-level superheader printed on recto (e.g. n0135-136 'Buddhist.')
-        for idx in range(len(v_cols) - 1, -1, -1):
-            vc_hp = [str(x).strip() for x in (v_cols[idx].get("header_path") or []) if str(x).strip()]
-            if len(vc_hp) == len(r0_hp) - 1:
-                sub_sig = tuple(_norm_header_seg(x) for x in vc_hp)
-                if sub_sig not in existing_r_subs:
-                    v_cols[idx]["header_path"] = [r0_top, *vc_hp]
-                    continue
-            break
+        # Guard against bleeding a recto group header onto a flat 1-level verso schema (e.g. DCHB cols 11..14 <- 'Land use').
+        v_has_matching_depth = any(
+            len([str(x).strip() for x in (vc.get("header_path") or []) if str(x).strip()])
+            >= len(r0_hp)
+            for vc in v_cols
+        )
+        if v_has_matching_depth:
+            for idx in range(len(v_cols) - 1, -1, -1):
+                vc_hp = [str(x).strip() for x in (v_cols[idx].get("header_path") or []) if str(x).strip()]
+                if len(vc_hp) == len(r0_hp) - 1:
+                    sub_sig = tuple(_norm_header_seg(x) for x in vc_hp)
+                    if sub_sig not in existing_r_subs:
+                        v_cols[idx]["header_path"] = [r0_top, *vc_hp]
+                        continue
+                break
 
     # Case 2: Trailing verso column has [Group, Metric/Pct, Leaf] and leading recto cols have [VariantGroup, Leaf]
     v_last_hp = [str(x).strip() for x in (v_cols[-1].get("header_path") or []) if str(x).strip()]
@@ -888,9 +1012,21 @@ def stitch_facing_spread(
     """
     warnings: list[str] = []
     v_cols = verso.get("columns") or []
-    r_cols = recto.get("columns") or []
+    raw_r_cols = recto.get("columns") or []
+    r_keep_len = _trailing_reference_col_start(raw_r_cols)
+    r_cols = raw_r_cols[:r_keep_len]
+    stripped_r_refs: list[tuple[int, str]] = [
+        (idx, _is_reference_col(raw_r_cols[idx])[1])
+        for idx in range(r_keep_len, len(raw_r_cols))
+    ]
     v_rows = verso.get("rows") or []
     r_rows = recto.get("rows") or []
+
+    v_tru_col_idx: int | None = None
+    for vi, vc in enumerate(v_cols):
+        if _is_reference_col(vc) == (True, "tru"):
+            v_tru_col_idx = vi
+            break
 
     merged_cols: list[dict[str, Any]] = []
     for i, vc in enumerate(v_cols):
@@ -898,8 +1034,9 @@ def stitch_facing_spread(
             "col_index": i,
             "printed_col_num": vc.get("printed_col_num", ""),
             "header_path": list(vc.get("header_path") or []),
+            "spread_slot": 0,
             "spread_half": "verso",
-            "source_col_index": i,
+            "source_col_index": int(vc.get("source_col_index", i)),
         }
         merged_cols.append(c_out)
     offset = len(merged_cols)
@@ -909,8 +1046,9 @@ def stitch_facing_spread(
             "col_index": offset + i,
             "printed_col_num": rc.get("printed_col_num", ""),
             "header_path": list(rc.get("header_path") or []),
+            "spread_slot": 0,
             "spread_half": "recto",
-            "source_col_index": i,
+            "source_col_index": int(rc.get("source_col_index", i)),
         }
         recto_merged_slice.append(c_out)
     _repair_gutter_straddled_headers(merged_cols, recto_merged_slice)
@@ -959,10 +1097,28 @@ def stitch_facing_spread(
         data_pos += 1
 
         v_cells = list(vr.get("cells") or [])
+        harvested_label = ""
         if rr is None:
             r_cells = [""] * len(r_cols)
         else:
-            r_cells = list(rr.get("cells") or [])
+            raw_r_cells = list(rr.get("cells") or [])
+            if len(raw_r_cells) == len(raw_r_cols) and r_keep_len < len(raw_r_cols):
+                for s_idx, s_kind in stripped_r_refs:
+                    s_val = str(raw_r_cells[s_idx] or "").strip()
+                    if not s_val:
+                        continue
+                    if s_kind == "label" and not harvested_label and not s_val.isdigit():
+                        harvested_label = s_val
+                    elif (
+                        s_kind == "tru"
+                        and v_tru_col_idx is not None
+                        and v_tru_col_idx < len(v_cells)
+                        and not str(v_cells[v_tru_col_idx] or "").strip()
+                    ):
+                        v_cells[v_tru_col_idx] = s_val
+                r_cells = raw_r_cells[:r_keep_len]
+            else:
+                r_cells = raw_r_cells[:r_keep_len] if len(raw_r_cells) > len(r_cols) and r_keep_len < len(raw_r_cols) else raw_r_cells
             if len(r_cells) != len(r_cols):
                 warnings.append(
                     f"Recto row {vr.get('row_index')} ({vr.get('row_label')}) had {len(r_cells)} "
@@ -972,15 +1128,38 @@ def stitch_facing_spread(
         row_scans = list(dict.fromkeys(v_scans + (r_scans if rr is not None else [])))
         row_ppage = spread_ppage if (rr is not None and spread_ppage) else v_ppage
         v_healed = [int(c) for c in (vr.get("healed_cols") or [])]
-        r_healed = [len(v_cols) + int(c) for c in ((rr or {}).get("healed_cols") or [])]
+        r_healed = [
+            len(v_cols) + int(c)
+            for c in ((rr or {}).get("healed_cols") or [])
+            if int(c) < len(r_cols)
+        ]
         merged_healed = sorted(set(v_healed + r_healed))
+        final_row_label = vr.get("row_label", "")
+        if not str(final_row_label or "").strip() and harvested_label:
+            final_row_label = harvested_label
+        v_src_sp = v_scans[0] if v_scans else vr.get("source_scan_page")
+        v_src_ri = vr.get("source_row_index", vr.get("row_index", len(merged_rows)))
+        r_src_sp = (
+            (r_scans[0] if r_scans else rr.get("source_scan_page")) if rr is not None else None
+        )
+        r_src_ri = (
+            rr.get("source_row_index", rr.get("row_index")) if rr is not None else None
+        )
         row_out: dict[str, Any] = {
             "row_index": len(merged_rows),
-            "source_row_index": vr.get("source_row_index", vr.get("row_index", len(merged_rows))),
+            "source_row_index": v_src_ri,
             "row_type": vr.get("row_type"),
             "group_path": list(vr.get("group_path") or []),
-            "row_label": vr.get("row_label", ""),
+            "row_label": final_row_label,
             "cells": v_cells + r_cells,
+            "spread_sources": {
+                "0": {
+                    "verso_scan_page": None if v_src_sp is None else int(v_src_sp),
+                    "verso_row_index": None if v_src_ri is None else int(v_src_ri),
+                    "recto_scan_page": None if r_src_sp is None else int(r_src_sp),
+                    "recto_row_index": None if r_src_ri is None else int(r_src_ri),
+                }
+            },
         }
         if merged_healed:
             row_out["healed_cols"] = merged_healed
@@ -1015,6 +1194,576 @@ def stitch_facing_spread(
     return stitched, warnings
 
 
+def _ensure_table_slot_provenance(table: dict[str, Any]) -> dict[str, Any]:
+    """Ensure every column has `(spread_slot, spread_half, source_col_index)` and every row has `spread_sources`."""
+    raw_cols = table.get("columns") or []
+    cols: list[dict[str, Any]] = []
+    for idx, c in enumerate(raw_cols):
+        cc = dict(c)
+        cc.setdefault("spread_slot", 0)
+        cc.setdefault("spread_half", "verso")
+        cc.setdefault("source_col_index", idx)
+        cols.append(cc)
+
+    has_recto_cols = any(c.get("spread_half") == "recto" for c in cols)
+    t_scans = [int(sp) for sp in (table.get("source_scan_pages") or [])]
+    rows: list[dict[str, Any]] = []
+    for idx, r in enumerate(table.get("rows") or []):
+        rc = dict(r)
+        if rc.get("row_type") == "section_header":
+            rows.append(rc)
+            continue
+        existing_ss = rc.get("spread_sources")
+        if isinstance(existing_ss, dict) and existing_ss:
+            rc["spread_sources"] = {str(k): dict(v) for k, v in existing_ss.items()}
+        else:
+            v_sp = rc.get("source_scan_page")
+            if v_sp is None and t_scans:
+                v_sp = t_scans[0]
+            v_ri = rc.get("source_row_index", rc.get("row_index", idx))
+            r_sp = rc.get("recto_source_scan_page")
+            if r_sp is None and has_recto_cols and len(t_scans) >= 2:
+                r_sp = t_scans[1]
+            r_ri = rc.get("recto_source_row_index")
+            if r_ri is None and r_sp is not None:
+                r_ri = v_ri
+            rc["spread_sources"] = {
+                "0": {
+                    "verso_scan_page": None if v_sp is None else int(v_sp),
+                    "verso_row_index": None if v_ri is None else int(v_ri),
+                    "recto_scan_page": None if r_sp is None else int(r_sp),
+                    "recto_row_index": None if r_ri is None else int(r_ri),
+                }
+            }
+        rows.append(rc)
+
+    out = dict(table)
+    out["columns"] = cols
+    out["rows"] = rows
+    return out
+
+
+def resolve_cell_provenance(
+    row: dict[str, Any],
+    col: dict[str, Any],
+    default_scan_pages: Sequence[int] | None = None,
+    *,
+    fallback_to_row_scan: bool = False,
+) -> tuple[int | None, int | None]:
+    """Resolve `(scan_page, source_row_index)` for `(row, col)` across N-spread stitched tables.
+
+    When `fallback_to_row_scan=False` (default, for Paddle witness & Stage-1 crop/heal routing),
+    returns `(None, None)` if the row was unprinted on `col`'s page (e.g. a 1961 `(a)` area-only row
+    padded on Spread 2/3, or a vertically synthesized `T/R/U` cell). When `fallback_to_row_scan=True`
+    (for `census_cells.scan_page` / `source_page_url`), falls back to the row's primary scan page.
+    """
+    c_idx = col.get("col_index")
+    syn_cols = row.get("synthesized_col_indices") or ()
+    if c_idx is not None and int(c_idx) in syn_cols:
+        if not fallback_to_row_scan:
+            return None, None
+        fb_sp = row.get("source_scan_page")
+        if fb_sp is None and default_scan_pages:
+            fb_sp = default_scan_pages[0]
+        fb_ri = row.get("source_row_index", row.get("row_index"))
+        return (
+            None if fb_sp is None else int(fb_sp),
+            None if fb_ri is None else int(fb_ri),
+        )
+
+    slot = int(col.get("spread_slot", 0) or 0)
+    is_recto = col.get("spread_half") == "recto"
+    sources = row.get("spread_sources")
+    slot_entry: dict[str, Any] | None = None
+    if isinstance(sources, dict):
+        cand = sources.get(str(slot))
+        if cand is None:
+            cand = sources.get(slot)  # type: ignore[call-overload]
+        if isinstance(cand, dict):
+            slot_entry = cand
+
+    if slot_entry is not None:
+        sp = slot_entry.get("recto_scan_page" if is_recto else "verso_scan_page")
+        ri = slot_entry.get("recto_row_index" if is_recto else "verso_row_index")
+        if sp is None and fallback_to_row_scan:
+            sp = slot_entry.get("verso_scan_page")
+            ri = slot_entry.get("verso_row_index")
+            if sp is None:
+                sp = row.get("source_scan_page")
+                ri = row.get("source_row_index", row.get("row_index"))
+            if sp is None and default_scan_pages:
+                sp = default_scan_pages[0]
+        return (
+            None if sp is None else int(sp),
+            None if ri is None else int(ri),
+        )
+
+    if is_recto:
+        sp = row.get("recto_source_scan_page")
+        if sp is None and default_scan_pages and len(default_scan_pages) >= 2 * slot + 2:
+            sp = default_scan_pages[2 * slot + 1]
+        ri = row.get("recto_source_row_index")
+        if ri is None and sp is not None:
+            ri = row.get("source_row_index", row.get("row_index"))
+    else:
+        sp = row.get("source_scan_page")
+        if sp is None and default_scan_pages and len(default_scan_pages) >= 2 * slot + 1:
+            sp = default_scan_pages[2 * slot]
+        ri = row.get("source_row_index", row.get("row_index"))
+    if sp is None and fallback_to_row_scan:
+        sp = row.get("source_scan_page")
+        if sp is None and default_scan_pages:
+            sp = default_scan_pages[0]
+    return (
+        None if sp is None else int(sp),
+        None if ri is None else int(ri),
+    )
+
+
+def group_columns_by_page_half(
+    columns: Sequence[dict[str, Any]],
+) -> list[tuple[tuple[int, str], list[int]]]:
+    """Group 0-based global column indices by `(spread_slot, spread_half)` ordered by `source_col_index`."""
+    buckets: dict[tuple[int, str], list[tuple[int, int]]] = {}
+    for global_ci, col in enumerate(columns):
+        slot = int(col.get("spread_slot", 0) or 0)
+        half = "recto" if col.get("spread_half") == "recto" else "verso"
+        src_ci = int(col.get("source_col_index", global_ci))
+        buckets.setdefault((slot, half), []).append((src_ci, global_ci))
+    ordered_keys = sorted(buckets, key=lambda k: (k[0], 1 if k[1] == "recto" else 0))
+    return [(key, [g_ci for _, g_ci in sorted(buckets[key])]) for key in ordered_keys]
+
+
+def _strip_trailing_reference_cols_from_table(table: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow-copied table with trailing right-margin repeated reference columns stripped."""
+    cols = list(table.get("columns") or [])
+    keep_len = _trailing_reference_col_start(cols)
+    if keep_len >= len(cols):
+        return table
+    stripped_refs = [
+        (idx, _is_reference_col(cols[idx])[1]) for idx in range(keep_len, len(cols))
+    ]
+    tru_ci = next(
+        (i for i, c in enumerate(cols[:keep_len]) if _is_reference_col(c) == (True, "tru")),
+        None,
+    )
+    new_cols: list[dict[str, Any]] = []
+    for idx, c in enumerate(cols[:keep_len]):
+        cc = dict(c)
+        cc["col_index"] = idx
+        new_cols.append(cc)
+    new_rows: list[dict[str, Any]] = []
+    for r in table.get("rows") or []:
+        rc = dict(r)
+        if rc.get("row_type") == "section_header":
+            new_rows.append(rc)
+            continue
+        cells = list(rc.get("cells") or [])
+        if len(cells) == len(cols):
+            for s_idx, s_kind in stripped_refs:
+                s_val = str(cells[s_idx] or "").strip()
+                if not s_val:
+                    continue
+                if (
+                    s_kind == "label"
+                    and not str(rc.get("row_label") or "").strip()
+                    and not s_val.isdigit()
+                ):
+                    rc["row_label"] = s_val
+                elif (
+                    s_kind == "tru"
+                    and tru_ci is not None
+                    and tru_ci < keep_len
+                    and not str(cells[tru_ci] or "").strip()
+                ):
+                    cells[tru_ci] = s_val
+            rc["cells"] = cells[:keep_len]
+        if rc.get("healed_cols"):
+            rc["healed_cols"] = [int(c) for c in rc["healed_cols"] if int(c) < keep_len]
+        new_rows.append(rc)
+    out = dict(table)
+    out["columns"] = new_cols
+    out["rows"] = new_rows
+    return out
+
+
+def _split_leading_reference_cols(
+    cols: list[dict[str, Any]],
+) -> tuple[list[tuple[int, dict[str, Any], str]], list[tuple[int, dict[str, Any]]]]:
+    """Split `cols` into `(leading_ref_cols, data_cols)` when advancing data columns (`>= 4`) follow."""
+    leading: list[tuple[int, dict[str, Any], str]] = []
+    idx = 0
+    while idx < min(2, len(cols)):
+        is_ref, kind = _is_reference_col(cols[idx])
+        if not is_ref:
+            break
+        rem_nums = [
+            n
+            for c in cols[idx + 1 :]
+            if (n := _parse_int_token(c.get("printed_col_num"))) is not None
+        ]
+        if not rem_nums or max(rem_nums) < 4:
+            break
+        leading.append((idx, cols[idx], kind))
+        idx += 1
+    data = [(j, cols[j]) for j in range(idx, len(cols))]
+    return leading, data
+
+
+def _clean_entity_name_for_chain(row: dict[str, Any]) -> str:
+    candidates = [str(row.get("row_label") or "").strip()]
+    gp = row.get("group_path") or []
+    if gp:
+        candidates.append(str(gp[-1]).strip())
+    for raw in candidates:
+        if not raw:
+            continue
+        s = normalize_row_label(raw)
+        s = re.sub(r"[*†‡§‖¶@#+$]+", "", s).strip()
+        s = _LEADING_NUM_RE.sub("", s).strip()
+        s = _SECTOR_SUFFIX_RE.sub("", s).strip()
+        s = _LABEL_TRAIL_RE.sub("", s).strip()
+        if (
+            s
+            and s
+            not in (
+                "t",
+                "r",
+                "u",
+                "total",
+                "rural",
+                "urban",
+                "do",
+                "ditto",
+                "states",
+                "union territories",
+            )
+            and not s.isdigit()
+        ):
+            return s
+    return ""
+
+
+def _can_chain_spreads_horizontally(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Return True if `right` continues `left`'s columns horizontally across the same row block."""
+    l_class = str(left.get("page_class") or "")
+    r_class = str(right.get("page_class") or "")
+    if l_class in _NON_TABLE_CLASSES or r_class in _NON_TABLE_CLASSES:
+        return False
+
+    l_cols = left.get("columns") or []
+    r_cols = right.get("columns") or []
+    if not l_cols or not r_cols:
+        return False
+
+    l_title = str(left.get("table_title") or "")
+    r_title = str(right.get("table_title") or "")
+    l_ids = _TABLE_ID_RE.findall(l_title.lower())
+    r_ids = _TABLE_ID_RE.findall(r_title.lower())
+    if l_ids and r_ids and l_ids[0].strip() != r_ids[0].strip():
+        return False
+
+    _, l_data_cols = _split_leading_reference_cols(l_cols)
+    _, r_data_cols = _split_leading_reference_cols(r_cols)
+    if not l_data_cols or not r_data_cols:
+        return False
+
+    l_nums = [
+        n
+        for _, c in l_data_cols
+        if (n := _parse_int_token(c.get("printed_col_num"))) is not None
+    ]
+    r_nums = [
+        n
+        for _, c in r_data_cols
+        if (n := _parse_int_token(c.get("printed_col_num"))) is not None
+    ]
+    if not l_nums or not r_nums:
+        return False
+
+    l_last = l_nums[-1]
+    r_first = r_nums[0]
+    r_last = r_nums[-1]
+    if r_first not in (l_last + 1, l_last + 2) or r_last < r_first:
+        return False
+    if any(n >= r_first for n in l_nums):
+        return False
+
+    l_data = [r for r in (left.get("rows") or []) if r.get("row_type") != "section_header"]
+    r_data = [r for r in (right.get("rows") or []) if r.get("row_type") != "section_header"]
+    if not l_data or not r_data:
+        return False
+
+    aligned_preview: list[dict[str, Any] | None] | None = None
+    if len(l_data) == len(r_data):
+        aligned_preview = list(r_data)
+    elif len(l_data) > len(r_data):
+        max_l_cells = max((len(r.get("cells") or []) for r in l_data), default=0)
+        tail_w = min(3, max(1, max_l_cells - 1))
+        if max_l_cells >= 2:
+            gutter_active = [
+                i
+                for i, r in enumerate(l_data)
+                if any(str(c).strip() for c in (r.get("cells") or [])[max_l_cells - tail_w :])
+            ]
+            if len(gutter_active) == len(r_data):
+                aligned_preview = [None] * len(l_data)
+                for r_pos, l_pos in enumerate(gutter_active):
+                    aligned_preview[l_pos] = r_data[r_pos]
+    if aligned_preview is None:
+        return False
+
+    named_pairs: list[tuple[str, str]] = []
+    for lr, rr in zip(l_data, aligned_preview):
+        if rr is None:
+            continue
+        ln = _clean_entity_name_for_chain(lr)
+        rn = _clean_entity_name_for_chain(rr)
+        if ln and rn:
+            named_pairs.append((ln, rn))
+    if len(named_pairs) >= 2:
+        matches = sum(
+            1
+            for a, b in named_pairs
+            if a == b or a in b or b in a or SequenceMatcher(None, a, b).ratio() >= 0.72
+        )
+        if matches / len(named_pairs) < 0.50:
+            return False
+
+    return True
+
+
+def _merge_titles_dedup(left_title: str, right_title: str) -> str:
+    lt = " ".join(str(left_title or "").split()).strip()
+    rt = " ".join(str(right_title or "").split()).strip()
+    if not rt:
+        return lt
+    if not lt:
+        return rt
+    if _strip_contd(lt) == _strip_contd(rt):
+        return lt
+    if rt.lower() in lt.lower():
+        return lt
+    if lt.lower() in rt.lower():
+        return rt
+    return f"{lt} {rt}".strip()
+
+
+def _merge_horizontal_spread_pair(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Horizontally chain `right` onto `left`, deduplicating or hoisting repeated reference columns."""
+    left = _ensure_table_slot_provenance(left)
+    right = _ensure_table_slot_provenance(right)
+    l_cols = [dict(c) for c in (left.get("columns") or [])]
+    r_cols = [dict(c) for c in (right.get("columns") or [])]
+    slot_offset = max((int(c.get("spread_slot", 0) or 0) for c in l_cols), default=0) + 1
+    r_slot_keys = sorted({int(c.get("spread_slot", 0) or 0) for c in r_cols}) or [0]
+    r_lead_refs, r_data_cols = _split_leading_reference_cols(r_cols)
+
+    existing_ref_by_kind: dict[str, int] = {}
+    for li, lc in enumerate(l_cols):
+        is_ref, kind = _is_reference_col(lc)
+        if is_ref and kind not in existing_ref_by_kind:
+            existing_ref_by_kind[kind] = li
+
+    hoisted_refs: list[tuple[int, dict[str, Any], str]] = []
+    dedup_refs: list[tuple[int, int, str]] = []  # (r_col_idx, l_col_idx, kind)
+    label_harvest_r_idxs: list[int] = []
+    for r_ci, r_col, kind in r_lead_refs:
+        if kind in ("tru", "year"):
+            if kind in existing_ref_by_kind:
+                dedup_refs.append((r_ci, existing_ref_by_kind[kind], kind))
+            else:
+                hoisted_refs.append((r_ci, r_col, kind))
+        elif kind == "label":
+            label_harvest_r_idxs.append(r_ci)
+
+    n_hoist = len(hoisted_refs)
+    merged_cols: list[dict[str, Any]] = []
+    for _, h_col, _ in hoisted_refs:
+        hc = dict(h_col)
+        hc["col_index"] = len(merged_cols)
+        hc["spread_slot"] = int(hc.get("spread_slot", 0) or 0) + slot_offset
+        merged_cols.append(hc)
+    for lc in l_cols:
+        lcc = dict(lc)
+        lcc["col_index"] = len(merged_cols)
+        merged_cols.append(lcc)
+    l_col_end = len(merged_cols)
+    r_kept_orig_indices = [orig_i for orig_i, _ in r_data_cols]
+    r_new_pos_by_orig = {
+        orig_i: l_col_end + pos for pos, orig_i in enumerate(r_kept_orig_indices)
+    }
+    for _, rc in r_data_cols:
+        rcc = dict(rc)
+        rcc["col_index"] = len(merged_cols)
+        rcc["spread_slot"] = int(rcc.get("spread_slot", 0) or 0) + slot_offset
+        merged_cols.append(rcc)
+
+    l_rows = left.get("rows") or []
+    r_rows = right.get("rows") or []
+    l_data = [r for r in l_rows if r.get("row_type") != "section_header"]
+    r_data = [r for r in r_rows if r.get("row_type") != "section_header"]
+    aligned_r = _align_verso_recto_data(l_data, r_data, warnings)
+
+    l_scans = list(left.get("source_scan_pages") or [])
+    r_scans = list(right.get("source_scan_pages") or [])
+    l_pp = str(left.get("printed_page_number") or "").strip()
+    r_pp = str(right.get("printed_page_number") or "").strip()
+    merged_pp = ", ".join(p for p in (l_pp, r_pp) if p)
+
+    merged_rows: list[dict[str, Any]] = []
+    data_pos = 0
+    for lr in l_rows:
+        if lr.get("row_type") == "section_header":
+            sec_copy = dict(lr)
+            sec_copy["row_index"] = len(merged_rows)
+            sec_copy["group_path"] = list(lr.get("group_path") or [])
+            sec_copy["cells"] = list(lr.get("cells") or [])
+            merged_rows.append(sec_copy)
+            continue
+
+        rr = aligned_r[data_pos] if data_pos < len(aligned_r) else None
+        data_pos += 1
+        l_cells = list(lr.get("cells") or [])
+        rr_cells = list((rr or {}).get("cells") or [])
+
+        hoist_cells: list[str] = []
+        for r_ci, _, _ in hoisted_refs:
+            hoist_cells.append(str(rr_cells[r_ci]) if rr is not None and r_ci < len(rr_cells) else "")
+
+        if rr is not None:
+            for r_ci, l_ci, _ in dedup_refs:
+                if (
+                    l_ci < len(l_cells)
+                    and not str(l_cells[l_ci] or "").strip()
+                    and r_ci < len(rr_cells)
+                    and str(rr_cells[r_ci] or "").strip()
+                ):
+                    l_cells[l_ci] = str(rr_cells[r_ci])
+
+        r_data_cells = [
+            (str(rr_cells[orig_i]) if (rr is not None and orig_i < len(rr_cells)) else "")
+            for orig_i in r_kept_orig_indices
+        ]
+
+        row_lbl = str(lr.get("row_label") or "")
+        if not row_lbl.strip() and rr is not None:
+            for r_ci in label_harvest_r_idxs:
+                if r_ci < len(rr_cells) and str(rr_cells[r_ci] or "").strip():
+                    row_lbl = str(rr_cells[r_ci]).strip()
+                    break
+            if not row_lbl.strip() and str(rr.get("row_label") or "").strip():
+                row_lbl = str(rr.get("row_label")).strip()
+
+        row_gp = list(lr.get("group_path") or [])
+        if not row_gp and rr is not None and rr.get("group_path"):
+            row_gp = list(rr.get("group_path") or [])
+
+        l_healed = [int(c) + n_hoist for c in (lr.get("healed_cols") or [])]
+        r_healed = [
+            r_new_pos_by_orig[int(c)]
+            for c in ((rr or {}).get("healed_cols") or [])
+            if int(c) in r_new_pos_by_orig
+        ]
+        for r_ci_pos, (orig_r_ci, _, _) in enumerate(hoisted_refs):
+            if orig_r_ci in [int(c) for c in ((rr or {}).get("healed_cols") or [])]:
+                r_healed.append(r_ci_pos)
+        merged_healed = sorted(set(l_healed + r_healed))
+
+        merged_ss: dict[str, dict[str, int | None]] = {
+            str(k): dict(v) for k, v in (lr.get("spread_sources") or {}).items()
+        }
+        if rr is not None:
+            rr_ss = rr.get("spread_sources") or {}
+            for r_sk in r_slot_keys:
+                src_entry = rr_ss.get(str(r_sk)) or rr_ss.get(r_sk)
+                if isinstance(src_entry, dict):
+                    merged_ss[str(r_sk + slot_offset)] = dict(src_entry)
+                else:
+                    merged_ss[str(r_sk + slot_offset)] = {
+                        "verso_scan_page": r_scans[0] if r_scans else None,
+                        "verso_row_index": rr.get("source_row_index", rr.get("row_index")),
+                        "recto_scan_page": r_scans[1] if len(r_scans) >= 2 else None,
+                        "recto_row_index": rr.get("recto_source_row_index"),
+                    }
+        else:
+            for r_sk in r_slot_keys:
+                merged_ss[str(r_sk + slot_offset)] = {
+                    "verso_scan_page": None,
+                    "verso_row_index": None,
+                    "recto_scan_page": None,
+                    "recto_row_index": None,
+                }
+
+        row_out = dict(lr)
+        row_out["row_index"] = len(merged_rows)
+        row_out["group_path"] = row_gp
+        row_out["row_label"] = row_lbl
+        row_out["cells"] = hoist_cells + l_cells + r_data_cells
+        row_out["spread_sources"] = merged_ss
+        if merged_healed:
+            row_out["healed_cols"] = merged_healed
+        elif "healed_cols" in row_out:
+            del row_out["healed_cols"]
+        row_scans = list(
+            dict.fromkeys(
+                list(lr.get("source_scan_pages") or l_scans)
+                + (list((rr or {}).get("source_scan_pages") or r_scans) if rr is not None else [])
+            )
+        )
+        if row_scans:
+            row_out["source_scan_pages"] = row_scans
+            row_out.setdefault("source_scan_page", row_scans[0])
+        if merged_pp:
+            row_out["printed_page"] = merged_pp
+        merged_rows.append(row_out)
+
+    return {
+        "page_class": "statistical_table_spread_stitched",
+        "printed_page_number": merged_pp,
+        "table_title": _merge_titles_dedup(
+            left.get("table_title", ""),
+            right.get("table_title", ""),
+        ),
+        "is_facing_spread_half": "none",
+        "columns": merged_cols,
+        "rows": merged_rows,
+        "footnotes": list(
+            dict.fromkeys(list(left.get("footnotes") or []) + list(right.get("footnotes") or []))
+        ),
+        "source_scan_pages": list(dict.fromkeys(l_scans + r_scans)),
+        "needs_guided_retry": bool(
+            left.get("needs_guided_retry") or right.get("needs_guided_retry")
+        ),
+    }
+
+
+def stitch_horizontal_spread_chain(
+    tables: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Chain consecutive multi-spread tables horizontally when `printed_col_num` advances monotonically."""
+    if not tables:
+        return [], []
+
+    cleaned = [
+        _strip_trailing_reference_cols_from_table(_ensure_table_slot_provenance(t))
+        for t in tables
+    ]
+    warnings: list[str] = []
+    chained: list[dict[str, Any]] = []
+    cur = cleaned[0]
+    for nxt in cleaned[1:]:
+        if _can_chain_spreads_horizontally(cur, nxt):
+            cur = _merge_horizontal_spread_pair(cur, nxt, warnings)
+        else:
+            chained.append(cur)
+            cur = nxt
+    chained.append(cur)
+    return chained, warnings
 def _norm_header_seg(text: str) -> str:
     s = " ".join(str(text or "").split()).lower()
     s = s.replace("—", "-").replace("–", "-")
@@ -1055,11 +1804,28 @@ def _is_headerless_continuation_cols(cols: list[dict[str, Any]]) -> bool:
     return True
 
 
+def _split_optional_leading_tru(
+    table: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    cols = list(table.get("columns") or [])
+    if len(cols) >= 2 and _is_reference_col(cols[0]) == (True, "tru"):
+        return cols[0], cols[1:]
+    return None, cols
+
+
 def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, Any]) -> bool:
     """Return True if next_table is a vertical multi-page continuation of prev_table."""
     p_cols = prev_table.get("columns") or []
     n_cols = next_table.get("columns") or []
-    if not p_cols or len(p_cols) != len(n_cols):
+    if not p_cols or not n_cols:
+        return False
+    if len(p_cols) != len(n_cols):
+        p_tru, p_rem = _split_optional_leading_tru(prev_table)
+        n_tru, n_rem = _split_optional_leading_tru(next_table)
+        if bool(p_tru) != bool(n_tru) and len(p_rem) == len(n_rem) and p_rem:
+            p_view = dict(prev_table, columns=p_rem)
+            n_view = dict(next_table, columns=n_rem)
+            return can_continue_vertically(p_view, n_view)
         return False
 
     p_rows = [r for r in (prev_table.get("rows") or []) if r.get("row_type") != "section_header"]
@@ -1085,12 +1851,22 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
     next_low = next_title.lower()
     has_contd = any(k in next_low for k in ("contd", "continued", "cont."))
 
+    p_base = _strip_contd(prev_title)
+    n_base = _strip_contd(next_title)
+    titles_similar = bool(
+        p_base and n_base and SequenceMatcher(None, p_base, n_base).ratio() >= 0.75
+    )
+
     # Headerless multi-page continuation (common in 1961-1981 PCAs and DCHBs)
     if (
         any(p_sig)
         and not _is_headerless_continuation_cols(p_cols)
         and _is_headerless_continuation_cols(n_cols)
-        and (not next_title.strip() or (has_contd and not n_ids))
+        and (
+            not next_title.strip()
+            or ((has_contd or titles_similar) and not n_ids)
+            or (titles_similar and p_ids == n_ids)
+        )
     ):
         return True
 
@@ -1099,12 +1875,6 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
     n_pcols = _printed_col_range(next_table)
     nonempty_pcols = sum(1 for x in p_pcols if x)
     pcols_match = nonempty_pcols >= max(1, len(p_cols) // 2) and p_pcols == n_pcols
-
-    p_base = _strip_contd(prev_title)
-    n_base = _strip_contd(next_title)
-    titles_similar = bool(
-        p_base and n_base and SequenceMatcher(None, p_base, n_base).ratio() >= 0.75
-    )
 
     if pcols_match and (has_contd or titles_similar):
         return True
@@ -1119,15 +1889,22 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
 
 
 def _stamp_row_provenance(table: dict[str, Any]) -> list[dict[str, Any]]:
-    t_scans = list(table.get("source_scan_pages") or [])
-    t_ppage = str(table.get("printed_page_number") or "").strip()
+    norm_tbl = _ensure_table_slot_provenance(table)
+    t_scans = list(norm_tbl.get("source_scan_pages") or [])
+    t_ppage = str(norm_tbl.get("printed_page_number") or "").strip()
     out: list[dict[str, Any]] = []
-    for idx, r in enumerate(table.get("rows") or []):
+    for idx, r in enumerate(norm_tbl.get("rows") or []):
         rc = dict(r)
         rc["group_path"] = list(rc.get("group_path") or [])
         rc["cells"] = list(rc.get("cells") or [])
         if rc.get("healed_cols"):
             rc["healed_cols"] = [int(c) for c in rc["healed_cols"]]
+        if rc.get("synthesized_col_indices"):
+            rc["synthesized_col_indices"] = [int(c) for c in rc["synthesized_col_indices"]]
+        if isinstance(rc.get("spread_sources"), dict):
+            rc["spread_sources"] = {
+                str(k): dict(v) for k, v in rc["spread_sources"].items()
+            }
         rc.setdefault("source_row_index", r.get("row_index", idx))
         if "source_scan_pages" not in rc and t_scans:
             rc["source_scan_pages"] = list(t_scans)
@@ -1139,20 +1916,141 @@ def _stamp_row_provenance(table: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _infer_row_tru_token(label: str, use_long_tokens: bool) -> str:
+    s = normalize_row_label(label)
+    if s in ("total", "t") or s.endswith(" total") or re.search(r"[\s.)\]—–\-]t$", s):
+        return "Total" if use_long_tokens else "T"
+    if s in ("rural", "r") or s.endswith(" rural") or re.search(r"[\s.)\]—–\-]r$", s):
+        return "Rural" if use_long_tokens else "R"
+    if s in ("urban", "u") or s.endswith(" urban") or re.search(r"[\s.)\]—–\-]u$", s):
+        return "Urban" if use_long_tokens else "U"
+    return ""
+
+
+def _prepend_synthesized_tru_col(
+    cols: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    tru_col_template: dict[str, Any],
+    ref_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    use_long = any(
+        str((r.get("cells") or [""])[0]).strip().lower() in ("total", "rural", "urban")
+        for r in ref_rows
+        if r.get("row_type") != "section_header" and (r.get("cells") or [])
+    )
+    new_cols = [dict(tru_col_template, col_index=0)]
+    for idx, c in enumerate(cols, start=1):
+        new_cols.append(dict(c, col_index=idx))
+    for r in rows:
+        if r.get("row_type") == "section_header":
+            continue
+        tok = _infer_row_tru_token(str(r.get("row_label") or ""), use_long)
+        r["cells"] = [tok, *list(r.get("cells") or [])]
+        if r.get("healed_cols"):
+            r["healed_cols"] = [int(c) + 1 for c in r["healed_cols"]]
+        prev_syn = [int(c) + 1 for c in (r.get("synthesized_col_indices") or [])]
+        r["synthesized_col_indices"] = [0, *prev_syn]
+    return new_cols, rows
+
+
+def _carry_group_path_across_continuation(
+    prev_rows: list[dict[str, Any]],
+    next_rows: list[dict[str, Any]],
+) -> None:
+    """Carry active Urban Agglomeration and open State/Section `group_path` across page breaks."""
+    prev_non_sec = [r for r in prev_rows if r.get("row_type") != "section_header"]
+    if not prev_non_sec:
+        return
+    last_r = prev_non_sec[-1]
+    if last_r.get("row_type") != "data":
+        return
+
+    last_gp = [str(g).strip() for g in (last_r.get("group_path") or []) if str(g).strip()]
+    last_lbl = str(last_r.get("row_label") or "").strip()
+
+    # 1. Active Urban Agglomeration carryover onto leading (a)..(z)/(i)..(x) component rows
+    ua_gp: list[str] = []
+    for idx, seg in enumerate(last_gp):
+        if _UA_HEADER_RE.search(seg):
+            ua_gp = last_gp[: idx + 1]
+    if not ua_gp and _UA_HEADER_RE.search(last_lbl) and not _UA_COMP_PREFIX_RE.match(last_lbl):
+        clean_ua = _SECTOR_SUFFIX_RE.sub("", _LABEL_TRAIL_RE.sub("", last_lbl)).strip()
+        clean_ua = _LABEL_TRAIL_RE.sub("", clean_ua).strip()
+        if clean_ua:
+            ua_gp = [*last_gp, clean_ua]
+
+    if ua_gp:
+        for rc in next_rows:
+            if rc.get("row_type") != "data":
+                break
+            r_lbl = _LABEL_TRAIL_RE.sub("", str(rc.get("row_label") or "")).lstrip(". ")
+            if not _UA_COMP_PREFIX_RE.match(r_lbl):
+                break
+            if not rc.get("group_path"):
+                rc["group_path"] = list(ua_gp)
+
+    # 2. Active outer State/Section carryover onto numbered child districts when outer prefix was omitted
+    outer_gp: list[str] = []
+    for seg in last_gp:
+        seg_clean = normalize_row_label(seg)
+        if (
+            not seg_clean
+            or seg_clean.startswith("india")
+            or _LEADING_NUM_RE.match(seg_clean)
+            or _UA_HEADER_RE.search(seg)
+            or _UA_COMP_PREFIX_RE.match(seg)
+        ):
+            break
+        outer_gp.append(seg)
+
+    if outer_gp:
+        outer_norms = {normalize_row_label(g) for g in outer_gp}
+        for rc in next_rows:
+            rtype = rc.get("row_type")
+            if rtype in ("section_header", "grand_total"):
+                break
+            cur_gp = [str(g).strip() for g in (rc.get("group_path") or []) if str(g).strip()]
+            if not cur_gp:
+                continue
+            first_norm = normalize_row_label(cur_gp[0])
+            if first_norm in outer_norms:
+                continue
+            if _LEADING_NUM_RE.match(first_norm):
+                rc["group_path"] = [*outer_gp, *cur_gp]
+            elif not _UA_HEADER_RE.search(cur_gp[0]):
+                break
+
+
 def stitch_vertical_continuations(tables: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive tables that continue the same schema across multiple pages."""
     if not tables:
         return []
 
     stitched_list: list[dict[str, Any]] = []
-    cur = dict(tables[0])
+    cur = _ensure_table_slot_provenance(tables[0])
+    cur["columns"] = [dict(c) for c in (cur.get("columns") or [])]
     cur["rows"] = _stamp_row_provenance(cur)
     cur["footnotes"] = list(cur.get("footnotes") or [])
     cur["source_scan_pages"] = list(cur.get("source_scan_pages") or [])
 
-    for nxt in tables[1:]:
+    for raw_nxt in tables[1:]:
+        nxt = _ensure_table_slot_provenance(raw_nxt)
         nxt_rows = _stamp_row_provenance(nxt)
         if can_continue_vertically(cur, nxt):
+            c_cols = cur.get("columns") or []
+            n_cols = [dict(c) for c in (nxt.get("columns") or [])]
+            if len(c_cols) != len(n_cols):
+                c_tru, _ = _split_optional_leading_tru(cur)
+                n_tru, _ = _split_optional_leading_tru(nxt)
+                if c_tru is not None and n_tru is None:
+                    _, nxt_rows = _prepend_synthesized_tru_col(
+                        n_cols, nxt_rows, c_tru, cur["rows"]
+                    )
+                elif n_tru is not None and c_tru is None:
+                    cur["columns"], cur["rows"] = _prepend_synthesized_tru_col(
+                        c_cols, cur["rows"], n_tru, nxt_rows
+                    )
+            _carry_group_path_across_continuation(cur["rows"], nxt_rows)
             base_idx = len(cur["rows"])
             for offset, rc in enumerate(nxt_rows):
                 rc["row_index"] = base_idx + offset
@@ -1173,6 +2071,7 @@ def stitch_vertical_continuations(tables: list[dict[str, Any]]) -> list[dict[str
                 r["row_index"] = idx
             stitched_list.append(cur)
             cur = dict(nxt)
+            cur["columns"] = [dict(c) for c in (cur.get("columns") or [])]
             cur["rows"] = nxt_rows
             cur["footnotes"] = list(cur.get("footnotes") or [])
             cur["source_scan_pages"] = list(cur.get("source_scan_pages") or [])

@@ -58,6 +58,7 @@ class ExtractionResult:
     endpoint: str = ""
     params: dict[str, Any] = field(default_factory=dict)
     extracted_at: str = ""
+    error: str | None = None
 
 
 def _sha256_text(text: str) -> str:
@@ -68,12 +69,15 @@ def _utc_iso_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _sleep_backoff(attempt: int, base_delay: float = 2.0, retry_after: str | None = None) -> None:
-    delay = min(30.0, base_delay * (2**attempt))
+def _sleep_backoff(attempt: int, base_delay: float = 2.5, retry_after: str | None = None) -> None:
     if retry_after:
         with contextlib.suppress(ValueError):
-            delay = max(delay, min(60.0, float(retry_after.strip())))
-    jitter = random.uniform(0.0, 0.4 * (2**attempt))
+            ra_val = float(retry_after.strip())
+            if ra_val > 0:
+                time.sleep(min(90.0, ra_val))
+                return
+    delay = min(32.0, base_delay * (2**attempt))
+    jitter = random.uniform(0.2, min(3.0, 0.25 * delay))
     time.sleep(delay + jitter)
 
 
@@ -81,8 +85,8 @@ def _post_with_retry(
     client: httpx.Client,
     url: str,
     payload: dict[str, Any],
-    max_retries: int = 4,
-    base_delay: float = 2.0,
+    max_retries: int = 6,
+    base_delay: float = 2.5,
 ) -> tuple[httpx.Response, float]:
     """POST JSON payload with exponential backoff + jitter on 429/5xx and transient httpx errors."""
     for attempt in range(max_retries):
@@ -164,35 +168,6 @@ def encode_image_webp(
         return encode_pil_image(img, fmt="WEBP", quality=92, upscale=upscale, sharpen=sharpen)
 
 
-def make_header_stitched_bands(
-    image_path: Path,
-    header_frac: float = 0.22,
-    split_frac: float = 0.56,
-    overlap_frac: float = 0.04,
-) -> tuple[Image.Image, Image.Image]:
-    """Create (top_band, bottom_band_with_header) so Ember gets 2x visual token resolution.
-
-    Top band covers [0 .. split_frac + overlap_frac].
-    Bottom band stitches [0 .. header_frac] on top of [split_frac - overlap_frac .. 1.0]
-    so the model always sees the exact column headers while reading the lower half.
-    """
-    with Image.open(image_path) as im:
-        img = im.convert("RGB")
-        w, h = img.size
-        y_hdr = round(h * header_frac)
-        y_split = round(h * split_frac)
-        y_ov = round(h * overlap_frac)
-
-        top_band = img.crop((0, 0, w, min(h, y_split + y_ov)))
-        hdr_strip = img.crop((0, 0, w, y_hdr))
-        bot_body = img.crop((0, max(y_hdr, y_split - y_ov), w, h))
-
-        bottom_band = Image.new("RGB", (w, hdr_strip.height + bot_body.height), (255, 255, 255))
-        bottom_band.paste(hdr_strip, (0, 0))
-        bottom_band.paste(bot_body, (0, hdr_strip.height))
-        return top_band, bottom_band
-
-
 class MuseEmberClient:
     """Meta Muse Ember 1.1 client with strict archival guardrails and retry/backoff."""
 
@@ -206,7 +181,7 @@ class MuseEmberClient:
         base_url: str | None = None,
         model: str | None = None,
         timeout: float = 120.0,
-        max_retries: int = 4,
+        max_retries: int = 6,
     ) -> None:
         self.api_key = api_key or os.environ["META_API_KEY"]
         self.base_url = (
@@ -226,6 +201,9 @@ class MuseEmberClient:
         return self
 
     def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
         self._client.close()
 
     def _call_b64(
@@ -276,10 +254,12 @@ class MuseEmberClient:
         resp, latency = _post_with_retry(self._client, endpoint, payload, max_retries=retries)
         data = resp.json()
 
-        choice = data["choices"][0]
+        choices = data.get("choices") or []
+        choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         finish_reason = choice.get("finish_reason") or "unknown"
-        content = choice.get("message", {}).get("content") or ""
-        usage = data.get("usage", {})
+        msg = choice.get("message") or {}
+        content = (msg.get("content") if isinstance(msg, dict) else "") or ""
+        usage = data.get("usage") or {}
         prompt_details = usage.get("prompt_tokens_details") or {}
         comp_details = usage.get("completion_tokens_details") or {}
 
@@ -446,7 +426,7 @@ class QwenMaxClient:
         api_key: str | None = None,
         model: str = "qwen4-max",
         timeout: float = 180.0,
-        max_retries: int = 4,
+        max_retries: int = 6,
     ) -> None:
         self.api_key = api_key or os.environ["DASHSCOPE_API_KEY"]
         self.model = model
@@ -460,6 +440,9 @@ class QwenMaxClient:
         return self
 
     def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
         self._client.close()
 
     def _call_b64_jpeg(
@@ -494,8 +477,10 @@ class QwenMaxClient:
         resp, latency = _post_with_retry(self._client, self.URL, payload, max_retries=retries)
         data = resp.json()
 
-        choice = data["choices"][0]
-        content = choice.get("message", {}).get("content") or ""
+        choices = data.get("choices") or []
+        choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+        msg = choice.get("message") or {}
+        content = (msg.get("content") if isinstance(msg, dict) else "") or ""
         usage = data.get("usage") or {}
         in_tok = int(usage.get("prompt_tokens", 0))
         out_tok = int(usage.get("completion_tokens", 0))
@@ -592,7 +577,7 @@ class GeminiHydrogenClient:
         thinking_level: str | None = "low",
         use_batch_pricing: bool = False,
         timeout: float = 180.0,
-        max_retries: int = 4,
+        max_retries: int = 6,
     ) -> None:
         self.api_key = api_key or os.environ["GEMINI_API_KEY"]
         self.model = model
@@ -608,6 +593,9 @@ class GeminiHydrogenClient:
         return self
 
     def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
         self._client.close()
 
     def _build_payload(
@@ -661,11 +649,25 @@ class GeminiHydrogenClient:
         resp, latency = _post_with_retry(self._client, clean_endpoint, payload, max_retries=retries)
         data = resp.json()
 
-        cand = data["candidates"][0]
-        finish_reason = cand.get("finishReason", "UNKNOWN")
-        parts = cand.get("content", {}).get("parts", [])
-        content = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        usage = data.get("usageMetadata", {})
+        candidates = data.get("candidates") or []
+        cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+        feedback = data.get("promptFeedback") or {}
+        block_reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+        finish_reason = str(cand.get("finishReason") or block_reason or "UNKNOWN")
+        content_obj = cand.get("content")
+        raw_parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
+        parts = raw_parts if isinstance(raw_parts, list) else []
+        content = "".join(
+            str(p.get("text") or "")
+            for p in parts
+            if isinstance(p, dict) and not p.get("thought")
+        )
+        err_msg: str | None = None
+        if not candidates:
+            err_msg = f"Gemini returned empty candidates (blockReason={block_reason or 'none'})"
+        elif not content and finish_reason not in ("STOP", "UNKNOWN"):
+            err_msg = f"Gemini returned empty content (finishReason={finish_reason})"
+        usage = data.get("usageMetadata") or {}
         in_tok = int(usage.get("promptTokenCount", 0))
         cached_tok = int(usage.get("cachedContentTokenCount", 0))
         out_tok = int(usage.get("candidatesTokenCount", 0))
@@ -705,6 +707,7 @@ class GeminiHydrogenClient:
                 "response_mime_type": "application/json" if json_schema is not None else None,
             },
             extracted_at=_utc_iso_now(),
+            error=err_msg,
         )
 
     def extract_pil_image(
@@ -761,7 +764,7 @@ class GeminiHeliumClient(GeminiHydrogenClient):
         thinking_level: str | None = "low",
         use_batch_pricing: bool = False,
         timeout: float = 180.0,
-        max_retries: int = 4,
+        max_retries: int = 6,
     ) -> None:
         super().__init__(
             api_key=api_key,
@@ -790,7 +793,7 @@ class GeminiFlashClient(GeminiHydrogenClient):
         thinking_level: str | None = "low",
         use_batch_pricing: bool = False,
         timeout: float = 180.0,
-        max_retries: int = 4,
+        max_retries: int = 6,
     ) -> None:
         super().__init__(
             api_key=api_key,
@@ -813,7 +816,7 @@ class QwenFlashClient(QwenMaxClient):
         api_key: str | None = None,
         model: str = "qwen3.8-flash",
         timeout: float = 180.0,
-        max_retries: int = 4,
+        max_retries: int = 6,
     ) -> None:
         super().__init__(
             api_key=api_key,

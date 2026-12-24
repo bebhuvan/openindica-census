@@ -8,19 +8,31 @@ Uses `poppler-utils` (`pdfinfo`, `pdfimages -list`, `pdftoppm`) to:
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import shutil
 import statistics
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
-from openindica_census.ia_client import PageScan, sha256_file
+from openindica_census.ia_client import (
+    PageScan,
+    apply_and_record_scan_orientation,
+    is_valid_image_file,
+    orient_sidecar_path,
+    sha256_file,
+)
 
 YEAR_RE = re.compile(r"\b(1[89]\d{2}|20\d{2})\b")
+PAGE_SIZE_PTS_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*x\s*([0-9]+(?:\.[0-9]+)?)")
+_RASTER_INFO_LOCK = threading.Lock()
+_RASTER_INFO_CACHE: dict[tuple[str, int], tuple[float | None, dict[int, tuple[int, bool]]]] = {}
 
 
 def parse_census_library_keywords(keywords: str) -> dict[str, Any]:
@@ -225,6 +237,76 @@ class LocalPDFClient:
             },
         }
 
+    def _get_raster_page_profile(self) -> tuple[float | None, dict[int, tuple[int, bool]]]:
+        """Return cached `(page_width_pts, {page_num: (max_raster_width_px, is_1bit_or_jbig2)})`."""
+        try:
+            mtime_ns = self.pdf_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        ckey = (str(self.pdf_path), mtime_ns)
+        with _RASTER_INFO_LOCK:
+            cached = _RASTER_INFO_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+
+        page_w_pts: float | None = None
+        if shutil.which("pdfinfo"):
+            proc = subprocess.run(
+                ["pdfinfo", str(self.pdf_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.lower().startswith("page size:"):
+                        m = PAGE_SIZE_PTS_RE.search(line)
+                        if m:
+                            page_w_pts = min(float(m.group(1)), float(m.group(2)))
+                        break
+
+        by_page: dict[int, tuple[int, bool]] = {}
+        if shutil.which("pdfimages"):
+            img_proc = subprocess.run(
+                ["pdfimages", "-list", str(self.pdf_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if img_proc.returncode == 0:
+                for line in img_proc.stdout.splitlines()[2:]:
+                    toks = line.split()
+                    if len(toks) >= 10 and toks[0].isdigit() and toks[3].isdigit():
+                        pg = int(toks[0])
+                        w_px = int(toks[3])
+                        h_px = int(toks[4]) if toks[4].isdigit() else w_px
+                        # Use minor/page-width dimension if sideways or raw width
+                        eff_w = min(w_px, h_px) if (w_px > h_px >= 1000) else w_px
+                        enc = toks[8].lower()
+                        bpc_1 = toks[9] == "1" or "jbig2" in enc or "ccitt" in enc
+                        prev_w, prev_1b = by_page.get(pg, (0, False))
+                        by_page[pg] = (max(prev_w, eff_w), prev_1b or bpc_1)
+
+        out = (page_w_pts, by_page)
+        with _RASTER_INFO_LOCK:
+            _RASTER_INFO_CACHE[ckey] = out
+        return out
+
+    def should_skip_highres_render(self, scan_page: int, max_native_width: int = 2100) -> bool:
+        """Return True when native PDF raster width is already `<= max_native_width` (`_w2000` saturates it)."""
+        page_w_pts, by_page = self._get_raster_page_profile()
+        info = by_page.get(scan_page)
+        if info is None:
+            return False
+        native_w, is_1bit = info
+        if native_w <= 0 or native_w > max_native_width:
+            return False
+        return bool(
+            is_1bit
+            or native_w >= 1400
+            or (page_w_pts is not None and page_w_pts >= 360.0)
+        )
+
     def render_page_image(
         self,
         scan_page: int,
@@ -232,6 +314,9 @@ class LocalPDFClient:
         width: int = 2000,
         overwrite: bool = False,
         filename: str | None = None,
+        *,
+        auto_orient: bool = True,
+        fixed_rotation_deg: int | None = None,
     ) -> PageScan:
         """Render 1-based PDF `scan_page` to `nXXXX.jpg` (`width=2000`) or `nXXXX_w<width>.jpg` via `pdftoppm`."""
         if not shutil.which("pdftoppm"):
@@ -243,8 +328,16 @@ class LocalPDFClient:
         dest = dest_dir / out_name
         page_url = f"{self.source_url}#page={scan_page}"
 
-        if overwrite or not dest.exists():
-            with tempfile.TemporaryDirectory() as tmpd:
+        existed_before = (not overwrite) and is_valid_image_file(dest)
+        if not existed_before:
+            if dest.exists():
+                with contextlib.suppress(OSError):
+                    dest.unlink(missing_ok=True)
+                    orient_sidecar_path(dest).unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(
+                dir=dest_dir,
+                prefix=f".pdftoppm_n{scan_page:04d}_",
+            ) as tmpd:
                 prefix = Path(tmpd) / "page"
                 proc = subprocess.run(
                     [
@@ -272,7 +365,14 @@ class LocalPDFClient:
                     raise RuntimeError(
                         f"pdftoppm failed on {self.pdf_path} page {scan_page}: {proc.stderr.strip()}"
                     )
-                shutil.move(str(rendered[0]), str(dest))
+                os.replace(rendered[0], dest)
+
+        applied_rot, raw_sha = apply_and_record_scan_orientation(
+            dest,
+            existed_before=existed_before,
+            auto_orient=auto_orient,
+            fixed_rotation_deg=fixed_rotation_deg,
+        )
 
         with Image.open(dest) as im:
             dims = im.size
@@ -288,4 +388,6 @@ class LocalPDFClient:
             image_sha256=sha256_file(dest),
             requested_width=width,
             render_method="local_pdf_pdftoppm",
+            applied_rotation_deg=applied_rot,
+            raw_source_sha256=raw_sha,
         )

@@ -5,26 +5,42 @@
 
 ---
 
-## 1. Current Verified State (2026-12-23 — Post Phase A Audit, Phase B Samples, Layer 1+3 & Verifier Audit)
-- **Code & Test Hygiene (Zero Sprawl):**
-  - `uv run ruff check src tests eval scripts` clean (`0` errors); `uv run pytest` passes **`34/34` tests** (8 Phase A/B + Layer 1/3 + Verifier-Audit multi-era regression tests in `tests/test_pipeline_hardening.py`).
-  - Canonical 7-doc structure (`README.md`, `INTENT.md`, `AGENTS.md`, `docs/MODEL_ROUTING.md`, `docs/LAYOUT_TAXONOMY.md`, `docs/LEARNING_LOG.md`, `docs/SESSION_HANDOFF.md`) and single unified benchmark CLI (`eval/benchmark.py`).
-- **Re-assembled 766-Page 1872 Bombay Census Part III Data Store (`data/bombay_1872_part3/release/`):**
-  - **766/766 pages** processed with `muse-ember-1.1` (`$7.155071` Stage-1 spend, `$9.34/1k pp.`; `backup_escalated_pages = 0`, `errata_ledger.csv = 0` rows; `$0.00` Stage-2 re-assembly).
-  - **339 assembled tables** (`14` pass, `269` fail, `56` unchecked — up from `9` pass at `8e77991` baseline).
-  - **Overall math pass rate:** **`86.48%`** (`87,689` passed / `13,713` failed — up from `85.96%` / `14,326` at `8e77991`, `-613` false failures eliminated at `$0`; `48` anti-Goodhart 2D orthogonal `PaddleOCR-VL-1.8` witness heals exported in `paddle_ocr/healed_cells_ledger.csv` and `paddle_healed_cells` in DuckDB/SQLite).
-  - **Cross-table checks (`22,996` total):** `cross_table_age_pct` `7,965` pass / `7,607` fail / `67` skipped; `cross_table_literacy_pct` `5,715` pass / `1,610` fail / `32` skipped.
-  - **Segregated Secondary Verification Corpus (`release/paddle_ocr/`):** `pages.jsonl` (`766` pp.), `full_document.md`, `925` HTML & CSV table blocks, `paddle_tables.parquet` (`408,806` cells), `healed_cells_ledger.csv` (`48` rows), and `witness_comparison.parquet`/`.csv` (`640,499` cells: `191,079` agreeing, `19,311` disagreements, `430,109` unmatched, **`90.82%`** comparable agreement at `row_match_score >= 0.55`).
-  - **Integrity:** `MANIFEST.sha256` verified **`12,866 / 12,866` files OK**.
-- **Modern / Post-Independence All-India Live Sample Releases (`61` pages across `1951`, `1961`, `1981`, `$2.9825` cumulative spend = `$2.6810` Phase B + `$0.3015` Layer-3 blind crop adjudication):**
-  - **1951 All-India (`data/phase_b_1951_app_241_264/release/`, `24` pp., NADA `28409`, 300-PPI 1-bit JBIG2, `$0.453660` = `$18.90/1k`):** `1` unified `309×16` table (`4,896` cells, 12 facing spreads stitched vertically, all `34/34` State/Zone blocks checked), **`229 / 235` (`97.45%`)** math pass (up from `91.82%`; `30` cells healed with `30/30` `pre_heal_cells` including `Travancore-Cochin` `9,280,425`, `0` false JBIG2 print errors, `6` queued items in `verification_queue.csv` including `Sikkim` printed `302` vs `392`), `0` `[illegible]`, **`97.49%`** Paddle agreement (`2,568` agree / `66` dis), `102/102` `MANIFEST.sha256` OK.
-  - **1961 All-India Union PCA (`data/phase_b_1961_union_pca_085_103/release/`, `19` pp., NADA `32530`, `4872×6245` broadsheet, `$2.488221` — `~$0.055` Stage-1 + `$0.1207` Layer-3 crops + `$2.31` historical pre-fix `SC+ST+Literates` crops now eliminated):** `9/9` paired spreads (`5/9` `100%` pass, `8,841` cells, `n0098–99` 4-row `(a)/(b)` area blocks realigned to `0` failures and all 12 `(a)` Surveyor General figures on `n0092` preserved verbatim), **`4,973 / 4,992` (`99.62%`)** math pass (up from `98.39%` / `73` fails → `19` queued discrepancies, `2` cells healed with `2/2` `pre_heal_cells`), `0` `[illegible]`, **`98.67%`** Paddle agreement (`3,050` agree / `41` dis), `111/111` `MANIFEST.sha256` OK.
-  - **1981 All-India PCA (`data/phase_b_1981_india_pca_081_098/release/`, `18` pp., IA `sochara.censusofindia1981.0000ppad`, `3145×4456` 360-PPI 24-bit RGB, `$0.040580` = `$2.25/1k`):** `9/9` paired spreads (`8/9` `100%` pass, `2,271` cells covering `INDIA` + all 21 States + UTs), **`1,420 / 1,421` (`99.93%`)** math pass (sole discrepancy is `INDIA * ‡ ††` `-90,839.0 km²` Pakistan/China-occupied J&K footnote exclusion), `1` `[illegible]` (`crops/n0086_gutter_full_r18.jpg` centered on `5 Himachal Pradesh` `211,071`), **`99.81%`** Paddle agreement (`533` agree / `1` dis), `137/137` `MANIFEST.sha256` OK.
-  - **Additional High-Res Master Ready Locally:** `data/pdfs/1971_india_union_pca_50751.pdf` (*1971 All-India Vol. I, Part II-A(ii): Union Primary Census Abstract*, NADA `32529`, `388` pp., **`3280 × 4320` @ 400 PPI**).
-- **Known Honest Limitations:**
-  - Pixel-baked 90° rotated broadsheets (`1872` `n0751`, `n0752`) remain unrotated because `useDocOrientationClassify=False` preserves `_w2000 -> _w3000` bbox alignment.
-  - `""` is still treated as `0.0` in `reconcile.py` for single-row structural blanks (parent-only summary columns with blank/nil children are skipped); Parquet/DuckDB/SQLite lack explicit `is_unavailable`/`is_not_applicable` booleans (only `.dta` separates `.d`/`.e`).
-  - On 1961 pages where full-page extraction compressed 4 stacked `(a)/(b)` area lines into 3 `T/R/U` rows (`n0092`), `(a)` Surveyor General figures are preserved verbatim on row `T` while those `12` `Area in Sq. miles` checks remain honestly queued in `verification_queue.csv` alongside `1 Patna`'s vertical printer transposition (`1,127 <-> 1,921`).
+## 1. Current Verified State (2026-12-24 — Post Wave 1–3 Multi-Era Hardening, Scale Readiness & Fresh-Eyes Verifier Sign-Off)
 
-## 2. Next Scaling Steps
-1. Run a controlled 18-page sample on the downloaded **400-PPI 1971 All-India Union PCA** (`data/pdfs/1971_india_union_pca_50751.pdf`, `--source-url "https://censusindia.gov.in/nada/index.php/catalog/32529"`, e.g. `--start 53 --end 70 --backup flash`) and/or **300-PPI RGB 1981 Kerala District Census Handbook** (`censusindia04indi` on IA) before scaling to full decennial Union PCA volumes (`~$2–$12` per full All-India volume).
+- **Code, Lint & Test Hygiene (Zero Sprawl):**
+  - `uv run ruff check src tests eval scripts` -> **`All checks passed!` (`0` errors)**.
+  - `uv run pytest -v` -> **`65 / 65` passed** across 5 modular test suites (`tests/test_reconcile_and_export.py`, `tests/test_pipeline_hardening.py`, `tests/test_wave2_reconcile_stitch.py`, `tests/test_wave2_scale_pipeline.py`, `tests/test_wave2_export_provenance.py`).
+  - Strictly the **7** canonical `.md` files (`README.md`, `INTENT.md`, `AGENTS.md`, `docs/MODEL_ROUTING.md`, `docs/LAYOUT_TAXONOMY.md`, `docs/LEARNING_LOG.md`, `docs/SESSION_HANDOFF.md`); `src/openindica_census/*.py` = `20,525` LOC.
+- **Key Architectural Capabilities Verified End-to-End:**
+  - **N-Spread Horizontal Chaining & Per-Slot Cell Provenance (`stitch.py`, `paddle_corpus.py`, `export.py`, `pipeline.py`):** `stitch_horizontal_spread_chain` joins 2- and 3-spread decennial tables (`1961` 49-col, `1971` 52-col, `1981 PCA` 31-col, `1981 DCHB` 18-col, `1991 Religion` 27–28-col) while tracking `(spread_slot, spread_half, source_col_index)` + `row["spread_sources"]` via `resolve_cell_provenance` / `group_columns_by_page_half` (`100%` of statistical table scan pages covered in `census_cells` and `paddle_witness_comparison`).
+  - **Zero-Drift `90°`/`270°` Broadsheet Pre-Rotation & Vertical Continuation Guard (`ia_client.py`, `pdf_client.py`, `stitch.py`, `pipeline.py`):** `detect_broadsheet_rotation_cw` (`tesseract --psm 0` + inner-cropped `--psm 6 tsv`; `36/36` across 5 eras, `0%` false rotation) orients pixel-baked sideways broadsheets at canonical `_w2000` ingest, locks `_w3000` to identical `applied_rotation_deg` via `scans/nXXXX.orient.json` (`useDocOrientationClassify=False` preserved), and prevents horizontal pairing / `guided_recto` truncation on headerless vertical continuations.
+  - **Right-Label-Aware Paddle Witness, Pre-Crop `$0` 2D Healing & Cost Gates (`paddle_client.py`, `tiling.py`, `pipeline.py`):** `_choose_label_split` strips right-hand `(T/R/U, Unit Name)` stubs (`1971` recto witness match `87.37%` @ `92.10%` agreement, `10` `$0` 2D heals); `_verify_errata_with_zoomed_crops` runs `$0` 2D Paddle healing first, enforces anti-transplant & anti-`[illegible]` crop guards, trips a `$0` circuit-breaker on `>= 50%` one-sided systematic multi-column failures, and gates `jbig2_detected=True` Stage-B Flash crops to tight `<= 4`-cell items.
+  - **Crash-Safe Atomic Checkpointing, Missingness Booleans & Scale Export (`ia_client.py`, `pdf_client.py`, `llm_clients.py`, `reconcile.py`, `export.py`, `provenance.py`):** Same-directory temp+`os.replace` writes, corrupt-JSON/JPEG self-healing resume + missing `.paddle.json` backfill, `0`-based IA `scandata` leaves (`0..N-1`), 60s-safe HTTP 429 backoff + shared thread-safe clients, canonical 0-based `col_index`, structural blank `""` (`value_numeric=None, is_nil=False`, `0` blank `verified_exact`) + `is_unavailable`/`is_not_applicable` across Parquet/DuckDB/SQLite/Stata, sex-brace & outer-collectorate ditto expansion, single-pass tidy/Parquet streaming SQLite build, `500`-sheet Excel cap, and automatic stale-artifact / orphan-crop purge.
+
+---
+
+## 2. Verified 8-Release Corpus Metrics (`sha256sum -c --quiet MANIFEST.sha256`: **8 / 8 PASS**)
+
+Cumulative new Wave 1–3 live API spend across the 4 `data/swarm_*` runs: **`$3.3044`** (`1971 PCA` `$0.8727`, `1971 Rotated Broadsheet` `$0.1359`, `1981 Kerala DCHB` `$0.0156`, `1991 Religion` `$2.2802` pre-circuit-breaker).
+
+| Release Directory | Era & Source | Table Scans *(Pages)* | Stitched Tables | Math Checks (`Passed / Total`) | Math Pass `%` | `$0` 2D Heals | Paddle Comparable Agree `%` *(Exact `%`)* | Geography Entities | `MANIFEST.sha256` Files |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `data/bombay_1872_part3` | 1872 Bombay Part III (`IA`) | 730 *(766)* | 331 | `85,496 / 98,862` | **86.48%** | 53 | **91.21%** *(59.57%)* | 6,335 | **8,737** |
+| `data/phase_b_1951_app_241_264` | 1951 Vol. I Part I-B (`JBIG2 PDF`) | 24 *(24)* | 1 | `232 / 238` | **97.48%** | 0 | **97.04%** *(95.95%)* | 35 | **102** |
+| `data/phase_b_1961_union_pca_085_103` | 1961 Union PCA (`300-PPI PDF`) | 18 *(19)* | 1 *(49-col)* | `5,893 / 5,922` | **99.51%** | 0 | **98.88%** *(98.86%)* | 90 | **92** |
+| `data/swarm_1971_union_pca` | 1971 Union PCA (`400-PPI PDF`) | 16 *(19)* | 2 *(incl. 52-col)* | `3,193 / 3,415` | **93.50%** | 10 | **92.66%** *(91.38%)* | 72 | **178** |
+| `data/swarm_rotated_1971_broadsheet` | 1971 Intro Broadsheet (`90° CW`) | 2 *(2)* | 1 *(9×92)* | `523 / 540` | **96.85%** | 0 | **99.38%** *(96.60%)* | 30 | **47** |
+| `data/phase_b_1981_india_pca_081_098` | 1981 India PCA (`360-PPI RGB IA`) | 18 *(18)* | 1 *(31-col)* | `1,869 / 1,870` | **99.95%** | 0 | **99.94%** *(99.77%)* | 25 | **77** |
+| `data/swarm_diverse_1981_kerala_dchb` | 1981 Kerala DCHB (`300-PPI RGB IA`) | 11 *(12)* | 3 *(incl. 18-col)* | `75 / 76` | **98.68%** | 0 | **81.56%** *(65.96%)* | 53 | **74** |
+| `data/swarm_diverse_1991_india_religion` | 1991 Paper 1 Religion (`JBIG2 PDF`) | 10 *(14)* | 3 *(27- & 28-col)* | `1,017 / 1,023` | **99.41%** | 0 | **100.00%** *(99.10%)* | 27 | **61** |
+
+---
+
+## 3. Ranked Next Full-Volume Run Recommendation
+
+1. **`#1` — 1961 All-India Union Primary Census Abstract (`data/pdfs/1961_india_union_pca.pdf`, NADA `32530`, `269` pp., 300-PPI 8-bit grayscale JPEG `4872×6245`, `jbig2_detected=False`):**
+   - **Why first:** Already local (zero IA download bottleneck), uncompressed-quality 8-bit grayscale (zero lossy 1-bit JBIG2 glyph swaps), unified 3-spread `49`-col N-spread chaining + `(a)/(b)` area alignment proven at **`99.51%` math pass / `98.88%` Paddle agreement**, estimated full-volume cost **`~$1.80–$3.20`** (`--backup flash -w 4`, `~35–50 min`).
+2. **`#2` — 1981 All-India Primary Census Abstract (`sochara.censusofindia1981.0000ppad` on IA, `788` leaves `0..787`, 360-PPI 24-bit RGB `3145×4456`):**
+   - **Why second:** Highest scan fidelity (`99.95%` math pass / `99.94%` Paddle agreement on 3-spread `31`-col tables; 0-based IA `scandata` leaves `0..787` now supported natively), estimated full-volume cost **`~$2.20–$4.00`** (`~90–120 min`). Prefer the IA RGB master over the low-res 1-bit JBIG2 NADA `26745` PDF.
+3. **`#3` — 1971 All-India Union Primary Census Abstract (`data/pdfs/1971_india_union_pca_50751.pdf`, NADA `32529`, `388` pp., 400-PPI 8-bit grayscale JPEG `3280×4320`):**
+   - **Why third:** Local 400-PPI grayscale master covering both pixel-baked `90° CCW` introductory broadsheets (`pp. 32–49`, verified at `96.85%` math pass / `99.38%` Paddle agreement) and 3-spread `52`-col district/UA tables (`93.50%` math pass / `92.66%` Paddle agreement), estimated full-volume cost **`~$4.50–$7.50`** (`--backup flash -w 4`, `~60–85 min`).

@@ -567,7 +567,22 @@ def validate_and_coerce_extraction(
             for ck in col:
                 if ck not in ("col_index", "printed_col_num", "header_path"):
                     log.append({"rule": "strip_unexpected_col_key", "col_index": idx, "key": ck})
-            col_idx = _coerce_int(col.get("col_index"), idx, f"columns[{idx}].col_index", log)
+            canonical_col_idx = len(coerced_cols)
+            raw_col_idx = _coerce_int(
+                col.get("col_index"),
+                canonical_col_idx,
+                f"columns[{idx}].col_index",
+                log,
+            )
+            if raw_col_idx != canonical_col_idx:
+                log.append(
+                    {
+                        "rule": "canonicalize_col_index",
+                        "field": f"columns[{canonical_col_idx}].col_index",
+                        "from": raw_col_idx,
+                        "to": canonical_col_idx,
+                    }
+                )
             p_num = _coerce_str(
                 col.get("printed_col_num"),
                 f"columns[{idx}].printed_col_num",
@@ -577,7 +592,7 @@ def validate_and_coerce_extraction(
             h_path = _coerce_str_list(col.get("header_path"), f"columns[{idx}].header_path", log)
             coerced_cols.append(
                 {
-                    "col_index": col_idx,
+                    "col_index": canonical_col_idx,
                     "printed_col_num": p_num,
                     "header_path": h_path,
                 }
@@ -603,7 +618,22 @@ def validate_and_coerce_extraction(
             for rk in row:
                 if rk not in ("row_index", "row_type", "group_path", "row_label", "cells"):
                     log.append({"rule": "strip_unexpected_row_key", "row_index": idx, "key": rk})
-            row_idx = _coerce_int(row.get("row_index"), idx, f"rows[{idx}].row_index", log)
+            canonical_row_idx = len(coerced_rows)
+            raw_row_idx = _coerce_int(
+                row.get("row_index"),
+                canonical_row_idx,
+                f"rows[{idx}].row_index",
+                log,
+            )
+            if raw_row_idx != canonical_row_idx:
+                log.append(
+                    {
+                        "rule": "canonicalize_row_index",
+                        "field": f"rows[{canonical_row_idx}].row_index",
+                        "from": raw_row_idx,
+                        "to": canonical_row_idx,
+                    }
+                )
             row_label = _coerce_str(
                 row.get("row_label"),
                 f"rows[{idx}].row_label",
@@ -684,7 +714,7 @@ def validate_and_coerce_extraction(
 
             coerced_rows.append(
                 {
-                    "row_index": row_idx,
+                    "row_index": canonical_row_idx,
                     "row_type": row_type,
                     "group_path": group_path,
                     "row_label": row_label,

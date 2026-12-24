@@ -1007,7 +1007,7 @@ def test_layer1_tru_cell_col_ab_stagger_dot_speck_and_integer_period_thousands()
     assert coerced_st["rows"][1]["cells"] == ["T", "(b) 5,554", "95,923", "100,118", "462,152", "240,548", "221,604"]
     assert coerced_st["rows"][3]["cells"] == ["U", "11", "21,409", "22,368", "108,595", "61,164", "47,431"]
     rep_st = reconcile_table(coerced_st)
-    assert rep_st.failed == 0 and rep_st.passed == 10
+    assert rep_st.failed == 0 and rep_st.passed == 9
 
 
 def test_layer3_stitched_recto_and_stage_b_blind_witness_crop_healing(
