@@ -372,12 +372,13 @@ def _realign_shifted_area_ab_blocks(
     rows: list[dict[str, Any]],
     log: list[dict[str, Any]],
 ) -> None:
-    """Realign 4-row `(a)`/`(b)` area blocks where VLM shifted right-hand `T/R/U` population up by 1 row.
+    """Realign 4-row `(a)`/`(b)` area blocks where VLM shifted `T/R/U` tags or population onto `(a)`.
 
     In 1961 Union PCAs, `Area` prints 4 lines (`(a)` Surveyor General, `(b)` State Survey `T`, `R`, `U`)
-    while `Houses` and `Population` print 3 lines (`T`, `R`, `U`). When a VLM places `T` population on
-    the `(a)` row (leaving `Houses` blank on row +0 and `Population` blank on row +3), shift the right-hand
-    `T/R/U` columns down onto rows +1..+3 so `(a)` remains its own row and `T, R, U` align across all columns.
+    while `Houses` and `Population` print 3 lines (`T`, `R`, `U`). Handles:
+    1. Right-hand `tail_cols` shifted up onto `(a)` leaving `r3[tail_cols]` blank.
+    2. `T/R/U` sector column/labels shifted up onto `(a)` while counts sit on `r1..r3` (either blank on `r0`
+       or with Total counts duplicated identically onto `r0` and `r1`).
     """
     non_sec_indices = [i for i, r in enumerate(rows) if r.get("row_type") != "section_header"]
     pos = 0
@@ -406,56 +407,236 @@ def _realign_shifted_area_ab_blocks(
             pos += 1
             continue
 
-        # Locate contiguous blank mid_cols followed by contiguous non-blank tail_cols on r0
+        # Ensure r2 and r3 do not start another `(a)` block
+        if re.match(r"^\(a\)\s*\d", c2[area_ci].strip(), re.IGNORECASE) or re.match(
+            r"^\(a\)\s*\d", c3[area_ci].strip(), re.IGNORECASE
+        ):
+            pos += 1
+            continue
+
+        # Case 1: contiguous blank mid_cols followed by shifted non-blank tail_cols on r0 with blank r3[tail]
         split_ci = -1
         for ci in range(area_ci + 1, w):
             if c0[ci].strip() != "":
                 split_ci = ci
                 break
-        if split_ci <= area_ci + 1:
-            pos += 1
-            continue
 
-        mid_cols = list(range(area_ci + 1, split_ci))
-        tail_cols = list(range(split_ci, w))
-        if not (
-            all(c0[c].strip() == "" for c in mid_cols)
-            and all(c0[c].strip() != "" for c in tail_cols)
-            and all(c1[c].strip() != "" for c in mid_cols + tail_cols)
-            and all(c2[c].strip() != "" for c in mid_cols + tail_cols)
-            and all(c3[c].strip() != "" for c in mid_cols)
-            and all(c3[c].strip() == "" for c in tail_cols)
-        ):
-            pos += 1
-            continue
+        if split_ci > area_ci + 1:
+            mid_cols = list(range(area_ci + 1, split_ci))
+            tail_cols = list(range(split_ci, w))
+            if (
+                all(c0[c].strip() == "" for c in mid_cols)
+                and all(c0[c].strip() != "" for c in tail_cols)
+                and all(c1[c].strip() != "" for c in mid_cols + tail_cols)
+                and all(c2[c].strip() != "" for c in mid_cols + tail_cols)
+                and all(c3[c].strip() != "" for c in mid_cols)
+                and all(c3[c].strip() == "" for c in tail_cols)
+            ):
+                for c in tail_cols:
+                    c3[c] = c2[c]
+                    c2[c] = c1[c]
+                    c1[c] = c0[c]
+                    c0[c] = ""
 
-        for c in tail_cols:
-            c3[c] = c2[c]
-            c2[c] = c1[c]
-            c1[c] = c0[c]
-            c0[c] = ""
+                if area_ci == 1 and [
+                    c0[0].strip().upper(),
+                    c1[0].strip().upper(),
+                    c2[0].strip().upper(),
+                    c3[0].strip().upper(),
+                ] == ["T", "R", "U", "U"]:
+                    c0[0], c1[0], c2[0], c3[0] = "", "T", "R", "U"
 
-        if area_ci == 1 and [c0[0].strip().upper(), c1[0].strip().upper(), c2[0].strip().upper(), c3[0].strip().upper()] == ["T", "R", "U", "U"]:
-            c0[0], c1[0], c2[0], c3[0] = "", "T", "R", "U"
+                if r0["row_type"] in ("subtotal", "total", "grand_total") and r1["row_type"] == "data":
+                    r1["row_type"] = r0["row_type"]
+                    r0["row_type"] = "data"
 
-        if r0["row_type"] in ("subtotal", "total", "grand_total") and r1["row_type"] == "data":
-            r1["row_type"] = r0["row_type"]
-            r0["row_type"] = "data"
+                if re.search(r"[\s.)\]—–\-]T$", r0["row_label"]) and re.search(
+                    r"[\s.)\]—–\-]U$", r3["row_label"]
+                ):
+                    r0["row_label"] = re.sub(r"T$", "(a)", r0["row_label"])
+                    r1["row_label"] = re.sub(r"R$", "T", r1["row_label"])
+                    r2["row_label"] = re.sub(r"U$", "R", r2["row_label"])
 
-        if re.search(r"[\s.)\]—–\-]T$", r0["row_label"]) and re.search(r"[\s.)\]—–\-]U$", r3["row_label"]):
-            r0["row_label"] = re.sub(r"T$", "(a)", r0["row_label"])
-            r1["row_label"] = re.sub(r"R$", "T", r1["row_label"])
-            r2["row_label"] = re.sub(r"U$", "R", r2["row_label"])
+                log.append(
+                    {
+                        "rule": "realign_staggered_area_ab_block",
+                        "row_indices": [
+                            r0["row_index"],
+                            r1["row_index"],
+                            r2["row_index"],
+                            r3["row_index"],
+                        ],
+                        "area_col": area_ci,
+                        "shifted_tail_cols": tail_cols,
+                    }
+                )
+                pos += 4
+                continue
 
-        log.append(
-            {
-                "rule": "realign_staggered_area_ab_block",
-                "row_indices": [r0["row_index"], r1["row_index"], r2["row_index"], r3["row_index"]],
-                "area_col": area_ci,
-                "shifted_tail_cols": tail_cols,
-            }
+        # Case 2: r1..r3 already hold T, R, U counts while r0 has blank or r1-duplicated counts
+        # and shifted T/R/U sector tags (e.g. ['T','R','U',''] or ['T','R','U','U'] or ['T','R','R','U']).
+        post_cols = list(range(area_ci + 1, w))
+        r0_post_blank_or_dup = all(
+            c0[c].strip() == "" or (c0[c].strip() == c1[c].strip() and c3[c].strip() != "")
+            for c in post_cols
         )
-        pos += 4
+        r123_populated = any(
+            c1[c].strip() != "" and c2[c].strip() != "" and c3[c].strip() != ""
+            for c in post_cols
+        )
+        tru_seq = (
+            [c0[0].strip().upper(), c1[0].strip().upper(), c2[0].strip().upper(), c3[0].strip().upper()]
+            if area_ci == 1
+            else []
+        )
+        has_shifted_tru = area_ci == 1 and tru_seq in (
+            ["T", "R", "U", ""],
+            ["T", "R", "U", "U"],
+            ["T", "R", "R", "U"],
+        )
+        has_dup_on_r0 = any(c0[c].strip() != "" and c0[c].strip() == c1[c].strip() for c in post_cols)
+        if r0_post_blank_or_dup and r123_populated and (has_shifted_tru or has_dup_on_r0):
+            cleared_cols: list[int] = []
+            for c in post_cols:
+                if c0[c].strip() != "":
+                    c0[c] = ""
+                    cleared_cols.append(c)
+            if area_ci == 1 and (has_shifted_tru or tru_seq[0] == "T"):
+                c0[0], c1[0], c2[0], c3[0] = "", "T", "R", "U"
+
+            if r0["row_type"] in ("subtotal", "total", "grand_total") and r1["row_type"] == "data":
+                r1["row_type"] = r0["row_type"]
+                r0["row_type"] = "data"
+
+            lbl0 = r0["row_label"].strip()
+            base_entity = re.sub(r"[\s.…—–\-]+(?:T|Total|\(a\))$", "", lbl0, flags=re.IGNORECASE).strip()
+            if re.search(r"[\s.)\]—–\-]T$", lbl0) or lbl0.upper() == "T":
+                r0["row_label"] = f"{base_entity} (a)".strip() if base_entity else "(a)"
+            lbl1 = r1["row_label"].strip()
+            if lbl1.upper() in ("", "R", "T"):
+                r1["row_label"] = f"{base_entity} T".strip() if base_entity else "T"
+            elif re.search(r"[\s.)\]—–\-]R$", lbl1):
+                r1["row_label"] = re.sub(r"R$", "T", lbl1)
+            lbl2 = r2["row_label"].strip()
+            if lbl2.upper() in ("", "U", "R"):
+                r2["row_label"] = "R"
+            elif re.search(r"[\s.)\]—–\-]U$", lbl2):
+                r2["row_label"] = re.sub(r"U$", "R", lbl2)
+            lbl3 = r3["row_label"].strip()
+            if not lbl3 or re.fullmatch(r"U(?:\s*\(cont\.?\))?", lbl3, re.IGNORECASE):
+                r3["row_label"] = "U"
+            elif re.search(r"U\s*\(cont\.?\)$", lbl3, re.IGNORECASE):
+                r3["row_label"] = re.sub(r"U\s*\(cont\.?\)$", "U", lbl3, flags=re.IGNORECASE)
+
+            if r0.get("group_path") and not r1.get("group_path"):
+                r1["group_path"] = list(r0["group_path"])
+
+            log.append(
+                {
+                    "rule": "realign_shifted_tru_area_ab_block",
+                    "row_indices": [
+                        r0["row_index"],
+                        r1["row_index"],
+                        r2["row_index"],
+                        r3["row_index"],
+                    ],
+                    "area_col": area_ci,
+                    "cleared_dup_cols": cleared_cols,
+                }
+            )
+            pos += 4
+            continue
+
+        pos += 1
+
+
+def _unstack_block_diagonal_multi_tier_rows(
+    columns: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    log: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fold block-diagonal `K`-tier stacked rows (`(K*M) x C` -> `M x C`) when a final leaf stacks horizontal tiers."""
+    if len(columns) < 3 or len(rows) < 6:
+        return rows
+    non_sec_pos = [i for i, r in enumerate(rows) if r.get("row_type") != "section_header"]
+    n_data = len(non_sec_pos)
+    if n_data < 6:
+        return rows
+
+    pnums: list[int] = []
+    for c in columns:
+        raw_p = str(c.get("printed_col_num") or "").strip().strip("().")
+        if not raw_p.isdigit():
+            return rows
+        pnums.append(int(raw_p))
+
+    runs: list[list[int]] = [[0]]
+    for ci in range(1, len(pnums)):
+        if pnums[ci] == pnums[ci - 1] + 1:
+            runs[-1].append(ci)
+        elif pnums[ci] > pnums[ci - 1] + 1:
+            runs.append([ci])
+        else:
+            return rows
+
+    k_tiers = len(runs)
+    if k_tiers not in (2, 3) or n_data % k_tiers != 0:
+        return rows
+    m_rows = n_data // k_tiers
+    if m_rows < 3:
+        return rows
+
+    n_cols = len(columns)
+    for pos_i in non_sec_pos:
+        if len(rows[pos_i].get("cells") or []) != n_cols:
+            return rows
+
+    for b_idx, col_run in enumerate(runs):
+        run_set = set(col_run)
+        other_cols = [c for c in range(n_cols) if c not in run_set]
+        tier_indices = non_sec_pos[b_idx * m_rows : (b_idx + 1) * m_rows]
+        has_any_in_run = False
+        for ri in tier_indices:
+            rcells = rows[ri]["cells"]
+            if any(rcells[oc].strip() != "" for oc in other_cols):
+                return rows
+            if any(rcells[ic].strip() != "" for ic in col_run):
+                has_any_in_run = True
+        if not has_any_in_run:
+            return rows
+
+    # Keep leading section headers (before tier 1 repeats) and merge cells across the K tiers
+    first_tier1_pos = non_sec_pos[m_rows]
+    out_rows: list[dict[str, Any]] = []
+    data_seen = 0
+    for idx in range(first_tier1_pos):
+        r = rows[idx]
+        if r.get("row_type") == "section_header":
+            rc = dict(r)
+            rc["row_index"] = len(out_rows)
+            out_rows.append(rc)
+            continue
+        m_pos = data_seen
+        data_seen += 1
+        merged_cells = list(r["cells"])
+        for b_idx in range(1, k_tiers):
+            src_row = rows[non_sec_pos[b_idx * m_rows + m_pos]]
+            for ci in runs[b_idx]:
+                merged_cells[ci] = src_row["cells"][ci]
+        rc = dict(r)
+        rc["row_index"] = len(out_rows)
+        rc["cells"] = merged_cells
+        out_rows.append(rc)
+
+    log.append(
+        {
+            "rule": "unstack_block_diagonal_multi_tier_rows",
+            "tiers": k_tiers,
+            "rows_before": len(rows),
+            "rows_after": len(out_rows),
+        }
+    )
+    return out_rows
 
 
 def validate_and_coerce_extraction(
@@ -723,6 +904,7 @@ def validate_and_coerce_extraction(
             )
 
     _realign_shifted_area_ab_blocks(coerced_rows, log)
+    coerced_rows = _unstack_block_diagonal_multi_tier_rows(coerced_cols, coerced_rows, log)
     footnotes = _coerce_str_list(raw.get("footnotes"), "footnotes", log)
 
     spread_half = _coerce_spread_half(

@@ -143,5 +143,21 @@
   - Emits `release/HUMAN_REVIEW_GUIDE.md` (with `> 400`-item colonial scale guard), backward-compatible 24-column `release/verification_queue.csv`, `Reviewer_Checklist` worksheet in `release/volume_tables.xlsx`, and collapsible `Human Review Checklist` triage card in `release/volume_reader.html`.
   - Refreshed all `8/8` multi-era releases (`$0.00` API spend; `8/8` `sha256sum -c --quiet MANIFEST.sha256` PASS; `68/68` tests passing; `0` ruff errors) and removed local-machine path leaks (`eval/benchmark.py`, `scripts/discover_ia_census.py`) for public GitHub readiness.
 
+---
+
+## 9. 2026-12-26 — Full 269-Page 1961 All-India Union PCA Extraction & 6 Deterministic Stage-2 Structural Fixes
+
+- **Full-Volume Scale & Audit Findings (`data/census_1961_india_union_pca_full`, 269 pp., NADA `#32530`):**
+  - `1961_india_union_pca.pdf` encodes all `269` pages in `300`-PPI `1-bit JBIG2` (`jbig2_detected=True`), properly flagged in `volume_metadata.json`.
+  - Pre-fix Stage-2 assembly initially showed `93.12%` math pass (`3,757` failures across `56` fragmented tables and `62` `[illegible]` cells). Root-cause inspection revealed **6 purely structural Stage-2 layout/reconciliation patterns** at full-volume scale (fixed test-first in `prompts.py`, `reconcile.py`, `stitch.py`, `pipeline.py`, `74/74` tests passing):
+    1. **Pure rate / sex-ratio / per-1,000 introductory statements (`t022`, `t025`, `t031`, `t032–33`):** Added `is_non_additive_table` in `reconcile.py` to skip `P = M + F` and `T = R + U` on pure ratio/proportion statements (`-1,361` false failures) while keeping horizontal/vertical sum checks active on mixed count+percentage tables.
+    2. **1961 `Town Group` & `Towns with Parts` hierarchies (`t036_n0228`, `t037_n0252`):** Generalized `_UA_HEADER_RE` and `_run_ua_hierarchy_checks` (`reconcile.py`, `stitch.py`) beyond 1971+ `Urban Agglomeration` to 1961 `Town Group` (`(a) -> (i),(ii)`) and direct `Towns with Parts` (`Town -> (i),(ii)`), preventing bottom-up `vertical_group_subtotal` from summing preceding Town Groups together (`-930` false failures).
+    3. **Shifted 4-row `(a)/(b)` dual-area blocks & outer-State `group_path` chaining (`n0098`, `n0164`, `n0194`):** Extended `_realign_shifted_area_ab_blocks` (`prompts.py`) and `_outer_section_containers` (`stitch.py`) so 3-spread `49`-column alignment stays intact across State transitions.
+    4. **Omitted all-nil (`..`) recto sector rows between `T == U` / `T == R` twins (`1 Madras Corp.`, `1 Greater Bombay`, `9 Calcutta`, `4 Yanam`):** Added `_find_omitted_nil_sector_indices` (with `(a)/(b)` area-prefix stripping in `_norm_nonref_sig_cell`, `stitch.py`) to insert structural blank rows where recto pages omit an empty Rural/Urban line (`-1,159` false row-shift failures).
+    5. **Block-diagonal stacked multi-tier final leaves (`n0224–225`, `n0264–265`) & section boundaries (`n0227`, `FOR CALCUTTA` vs `FOR MADRAS`):** Added `_unstack_block_diagonal_multi_tier_rows` (`prompts.py`), `_is_interleaved_multi_tier_spread` (`stitch.py`), and prose/scope break guards so the volume stitches cleanly into the exact 4 printed `49`-column Union PCA tables (`t035`, `t036`, `t037`, `t038`).
+    6. **Band-split header-crop echoes (`n0240`, `n0250`) & `guided_recto` hallucinated `[illegible]` regressions (`n0145`, `n0165`):** Deduped repeated band headers in `merge_band_tables` (`stitch.py`) and enforced `new_ill <= old_ill` + `_maybe_recover_stage1_raw_extraction` (`pipeline.py`), eliminating `55` false `[illegible]` cells (`62 -> 7` genuine physical scan-damage cells).
+  - **Post-Fix Verified Metrics (`$0.00` Stage-2 re-assembly):** **`59,868 / 60,161` (`99.51%`)** math pass across `38` tables (`106,569` cells, `2,161` geography entities), **`81,402 / 82,304` (`98.90%`)** `PaddleOCR-VL-1.8` comparable agreement (`269 / 269` pages), `7` `$0` 2D heals, `300` human review items (`7 P1 / 71 P2 / 222 P3`), `876 / 876` `MANIFEST.sha256` PASS, and exact footnote verification that the All-India `+297,853` (`147,100 M + 150,753 F`) worker/non-worker residual equals NEFA's `336,558 − 38,705 = 297,853` simplified-schedule rural population.
+
+
 
 

@@ -19,6 +19,7 @@ from openindica_census.stitch import (
     _parse_int_token,
     can_pair_facing_spread,
     group_columns_by_page_half,
+    merge_band_tables,
     resolve_cell_provenance,
     stitch_facing_spread,
     stitch_horizontal_spread_chain,
@@ -730,5 +731,332 @@ def test_headerless_vertical_broadsheet_not_paired_horizontally() -> None:
     assert len(vert) == 1
     assert len(vert[0]["columns"]) == 3
     assert len(vert[0]["rows"]) == 6
+
+
+def test_non_additive_rate_ratio_per1000_table_titles() -> None:
+    """Pure rate, sex-ratio, percentage-prevalence, and per-1,000 distribution titles skip additive M+F / T=R+U."""
+    # 1. Sex-ratio table (1961 p. LXVI)
+    sr_tbl = {
+        "table_title": "Sex-ratio (females per 1,000 males) among total population and total workers in total, rural and urban",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "3", "header_path": ["Total population"]},
+            {"col_index": 2, "printed_col_num": "4", "header_path": ["Workers", "Total workers (I-IX)"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["INDIA"], "row_label": "Total", "cells": ["Total", "941", "461"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["INDIA"], "row_label": "Rural", "cells": ["Rural", "963", "520"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["INDIA"], "row_label": "Urban", "cells": ["Urban", "845", "179"]},
+        ],
+    }
+    assert reconcile_table(sr_tbl).failed == 0
+
+    # 2. Per-1,000 distribution by sex & sector (1961 p. LXX)
+    p1000_tbl = {
+        "table_title": "Distribution of 1,000 persons, males and females of total, rural and urban areas",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "3", "header_path": ["Total Population", "Persons"]},
+            {"col_index": 2, "printed_col_num": "4", "header_path": ["Total Population", "Males"]},
+            {"col_index": 3, "printed_col_num": "5", "header_path": ["Total Population", "Females"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["INDIA"], "row_label": "Total", "cells": ["Total", "1,000", "1,000", "1,000"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["INDIA"], "row_label": "Rural", "cells": ["Rural", "1,000", "1,000", "1,000"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["INDIA"], "row_label": "Urban", "cells": ["Urban", "1,000", "1,000", "1,000"]},
+        ],
+    }
+    assert reconcile_table(p1000_tbl).failed == 0
+
+    # 3. Literacy rates & SC/ST percentage-prevalence tables (1961 pp. XLII, XLVI)
+    for title in (
+        "Percentage distribution of members of Scheduled Castes and Scheduled Tribes in rural and urban areas to the total population, 1961",
+        "Literacy / Among Total / Literacy rates in selected ranges of age, 1961",
+    ):
+        rate_tbl = {
+            "table_title": title,
+            "columns": [
+                {"col_index": 0, "printed_col_num": "2", "header_path": ["Total", "Persons"]},
+                {"col_index": 1, "printed_col_num": "3", "header_path": ["Total", "Males"]},
+                {"col_index": 2, "printed_col_num": "4", "header_path": ["Total", "Females"]},
+            ],
+            "rows": [
+                {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "INDIA", "cells": ["14.67", "14.56", "14.80"]},
+            ],
+        }
+        assert reconcile_table(rate_tbl).failed == 0
+
+    # 4. Mixed count + percentage table MUST still verify integer count columns
+    mixed_tbl = {
+        "table_title": "Population of members of Scheduled Castes in urban areas and their percentage to total Population, 1961",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Population", "Persons"]},
+            {"col_index": 1, "printed_col_num": "3", "header_path": ["Population", "Males"]},
+            {"col_index": 2, "printed_col_num": "4", "header_path": ["Population", "Females"]},
+            {"col_index": 3, "printed_col_num": "5", "header_path": ["Percentage to total", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "INDIA", "cells": ["100", "60", "40", "14.67"]},
+        ],
+    }
+    rep_mixed = reconcile_table(mixed_tbl)
+    assert rep_mixed.passed == 1 and rep_mixed.failed == 0
+
+
+def test_1961_town_group_and_town_with_parts_two_tier_hierarchy() -> None:
+    """1961 Town Groups and Towns with Parts (`(a)->(i),(ii)` or direct `(i),(ii)`) reconcile top-down even if tagged subtotal."""
+    tg_tbl = {
+        "table_title": "UNION PRIMARY CENSUS ABSTRACTS",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "6", "header_path": ["Total Population", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "subtotal", "group_path": ["ANDHRA PRADESH"], "row_label": "Hyderabad Town Group", "cells": ["U", "1,200"]},
+            {"row_index": 1, "row_type": "subtotal", "group_path": ["ANDHRA PRADESH", "Hyderabad Town Group"], "row_label": "(a) Hyderabad (M.C.)", "cells": ["U", "1,000"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["ANDHRA PRADESH", "Hyderabad Town Group"], "row_label": "(i) Hyderabad Division", "cells": ["U", "800"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["ANDHRA PRADESH", "Hyderabad Town Group"], "row_label": "(ii) Secunderabad Division", "cells": ["U", "200"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["ANDHRA PRADESH", "Hyderabad Town Group"], "row_label": "(b) Secunderabad Cantonment", "cells": ["U", "200"]},
+            {"row_index": 5, "row_type": "subtotal", "group_path": ["PUNJAB"], "row_label": "Pathankot", "cells": ["U", "54,810"]},
+            {"row_index": 6, "row_type": "data", "group_path": ["PUNJAB", "Pathankot"], "row_label": "(i) Pathankot (M.C.)", "cells": ["U", "46,330"]},
+            {"row_index": 7, "row_type": "data", "group_path": ["PUNJAB", "Pathankot"], "row_label": "(ii) Pathankot (M.A.)", "cells": ["U", "8,480"]},
+        ],
+    }
+    rep = reconcile_table(tg_tbl)
+    assert rep.failed == 0
+    assert rep.passed == 3
+
+
+def test_realign_area_ab_shifted_tru_and_3spread_outer_section_chain() -> None:
+    """4-row `(a)`/`(b)` blocks with shifted T/R/U (blank or duplicated Total counts on `(a)`) realign and chain 3 spreads."""
+    raw_s1_v = {
+        "page_class": "statistical_table_single",
+        "is_facing_spread_half": "none",
+        "printed_page_number": "14",
+        "table_title": "UNION PRIMARY",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "3", "header_path": ["Area in Sq. miles"]},
+            {"col_index": 2, "printed_col_num": "4", "header_path": ["Occupied houses"]},
+            {"col_index": 3, "printed_col_num": "6", "header_path": ["Total Population", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["ASSAM—concld."], "row_label": "9 Khasi Hills T", "cells": ["T", "(a) 5,546", "", ""]},
+            {"row_index": 1, "row_type": "data", "group_path": ["ASSAM—concld."], "row_label": "R", "cells": ["R", "(b) 5,554", "95,923", "462,152"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["ASSAM—concld."], "row_label": "U", "cells": ["U", "5,543", "74,514", "353,557"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["ASSAM—concld."], "row_label": "", "cells": ["", "11", "21,409", "108,595"]},
+            # Duplicated Total count on `(a)` row (n0194 pattern)
+            {"row_index": 4, "row_type": "data", "group_path": ["UTTAR PRADESH—contd."], "row_label": "27 Kanpur", "cells": ["T", "(a) 2,357", "", "2,381,353"]},
+            {"row_index": 5, "row_type": "data", "group_path": ["UTTAR PRADESH—contd."], "row_label": "27 Kanpur", "cells": ["R", "(b) 2,398", "388,421", "2,381,353"]},
+            {"row_index": 6, "row_type": "data", "group_path": ["UTTAR PRADESH—contd."], "row_label": "27 Kanpur", "cells": ["R", "2,283", "225,021", "1,405,062"]},
+            {"row_index": 7, "row_type": "data", "group_path": ["UTTAR PRADESH—contd."], "row_label": "27 Kanpur", "cells": ["U", "115", "163,400", "976,291"]},
+        ],
+    }
+    coerced_v, _ = validate_and_coerce_extraction(raw_s1_v)
+    rep_v = reconcile_table(coerced_v)
+    assert rep_v.failed == 0
+    assert rep_v.passed >= 4
+
+    # Spread 2 & Spread 3 with 6 populated rows where Spread 3 R/U rows carry only outer State group_path
+    s2 = {
+        "page_class": "statistical_table_spread_stitched",
+        "printed_page_number": "16-17",
+        "table_title": "UNION PRIMARY CENSUS ABSTRACTS",
+        "source_scan_pages": [100, 101],
+        "columns": [{"col_index": 0, "printed_col_num": "7", "header_path": ["Workers", "Persons"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["ASSAM—concld.", "9 Khasi Hills"], "row_label": "T", "cells": ["200"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["ASSAM—concld.", "9 Khasi Hills"], "row_label": "R", "cells": ["150"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["ASSAM—concld.", "9 Khasi Hills"], "row_label": "U", "cells": ["50"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["UTTAR PRADESH—contd.", "27 Kanpur"], "row_label": "T", "cells": ["800"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["UTTAR PRADESH—contd.", "27 Kanpur"], "row_label": "R", "cells": ["500"]},
+            {"row_index": 5, "row_type": "data", "group_path": ["UTTAR PRADESH—contd.", "27 Kanpur"], "row_label": "U", "cells": ["300"]},
+        ],
+    }
+    s3 = {
+        "page_class": "statistical_table_spread_stitched",
+        "printed_page_number": "18-19",
+        "table_title": "UNION PRIMARY CENSUS ABSTRACTS",
+        "source_scan_pages": [102, 103],
+        "columns": [{"col_index": 0, "printed_col_num": "8", "header_path": ["Non-workers", "Persons"]}],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["ASSAM—concld."], "row_label": "9 Khasi Hills T", "cells": ["262,152"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["ASSAM—concld."], "row_label": "R", "cells": ["203,557"]},
+            {"row_index": 2, "row_type": "data", "group_path": ["ASSAM—concld."], "row_label": "U", "cells": ["58,595"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["UTTAR PRADESH"], "row_label": "27 Kanpur T", "cells": ["1,581,353"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["UTTAR PRADESH"], "row_label": "R", "cells": ["905,062"]},
+            {"row_index": 5, "row_type": "data", "group_path": ["UTTAR PRADESH"], "row_label": "U", "cells": ["676,291"]},
+        ],
+    }
+    coerced_v["source_scan_pages"] = [98]
+    chained, warns = stitch_horizontal_spread_chain([coerced_v, s2, s3])
+    assert len(chained) == 1
+    assert len(chained[0]["columns"]) == 6
+    assert warns == []
+
+
+def test_align_omitted_all_nil_sector_row_on_recto() -> None:
+    """Omitted all-`..` Rural/Urban row between identical `T == U` (or `T == R`) rows on recto aligns without shifting subsequent units."""
+    verso = {
+        "page_class": "statistical_table_spread_verso",
+        "is_facing_spread_half": "verso_left",
+        "printed_page_number": "50",
+        "table_title": "UNION PRIMARY",
+        "source_scan_pages": [134],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "6", "header_path": ["Total Population", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": ["MADRAS", "1 Madras (Corp.)"], "row_label": "T", "cells": ["T", "1,729,141"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["MADRAS", "1 Madras (Corp.)"], "row_label": "R", "cells": ["R", ".."]},
+            {"row_index": 2, "row_type": "data", "group_path": ["MADRAS", "1 Madras (Corp.)"], "row_label": "U", "cells": ["U", "1,729,141"]},
+            {"row_index": 3, "row_type": "data", "group_path": ["MADRAS", "2 Chingleput"], "row_label": "T", "cells": ["T", "2,196,412"]},
+            {"row_index": 4, "row_type": "data", "group_path": ["MADRAS", "2 Chingleput"], "row_label": "R", "cells": ["R", "1,740,734"]},
+            {"row_index": 5, "row_type": "data", "group_path": ["MADRAS", "2 Chingleput"], "row_label": "U", "cells": ["U", "455,678"]},
+        ],
+    }
+    recto = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "51",
+        "table_title": "CENSUS ABSTRACTS",
+        "source_scan_pages": [135],
+        "columns": [
+            {"col_index": 0, "printed_col_num": "9", "header_path": ["Scheduled Castes", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "", "cells": ["214,103"]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["214,103"]},
+            {"row_index": 2, "row_type": "data", "group_path": [], "row_label": "", "cells": ["616,640"]},
+            {"row_index": 3, "row_type": "data", "group_path": [], "row_label": "", "cells": ["554,151"]},
+            {"row_index": 4, "row_type": "data", "group_path": [], "row_label": "", "cells": ["62,489"]},
+        ],
+    }
+    stitched, warns = stitch_facing_spread(verso, recto)
+    assert warns == []
+    assert stitched["rows"][1]["cells"] == ["R", "..", ".."]
+    assert stitched["rows"][3]["cells"] == ["T", "2,196,412", "616,640"]
+    rep = reconcile_table(stitched)
+    assert rep.failed == 0 and rep.passed == 4
+
+    # Dual-area `(a) 49 (b) 49` on T vs `49` on U must also match as identical T == U twins
+    verso_ab = dict(
+        verso,
+        columns=[
+            {"col_index": 0, "printed_col_num": "2", "header_path": ["Total Rural Urban"]},
+            {"col_index": 1, "printed_col_num": "3", "header_path": ["Area in Sq. miles"]},
+            {"col_index": 2, "printed_col_num": "6", "header_path": ["Total Population", "Persons"]},
+        ],
+        rows=[
+            {"row_index": 0, "row_type": "data", "group_path": ["MADRAS", "1 Madras"], "row_label": "T", "cells": ["T", "(a) 49\n(b) 49", "1,729,141"]},
+            {"row_index": 1, "row_type": "data", "group_path": ["MADRAS", "1 Madras"], "row_label": "R", "cells": ["R", "..", ".."]},
+            {"row_index": 2, "row_type": "data", "group_path": ["MADRAS", "1 Madras"], "row_label": "U", "cells": ["U", "49", "1,729,141"]},
+        ],
+    )
+    recto_ab = dict(recto, rows=recto["rows"][:2])
+    st_ab, warns_ab = stitch_facing_spread(verso_ab, recto_ab)
+    assert warns_ab == []
+    assert st_ab["rows"][1]["cells"] == ["R", "..", "..", ".."]
+
+    # Conflicting `FOR <REGION>` titles must NOT merge vertically, while 1 missing printed_col_num DOES merge
+    calc = {
+        "table_title": "UNION PRIMARY CENSUS ABSTRACTS FOR CALCUTTA INDUSTRIAL REGION",
+        "columns": [{"col_index": i, "printed_col_num": str(i + 2), "header_path": [f"H{i}"]} for i in range(10)],
+        "rows": [{"row_index": 0, "row_type": "data", "group_path": [], "row_label": "A", "cells": ["1"] * 10}],
+    }
+    madr = dict(calc, table_title="UNION PRIMARY CENSUS ABSTRACTS FOR MADRAS INDUSTRIAL REGION")
+    # Make 1 header differ so exact p_sig==n_sig doesn't bypass title check (as in real OCR)
+    madr["columns"] = [dict(c) for c in calc["columns"]]
+    madr["columns"][0] = {"col_index": 0, "printed_col_num": "2", "header_path": ["H0 variant"]}
+    assert len(stitch_vertical_continuations([calc, madr])) == 2
+
+    calc_cont = dict(calc, table_title="UNION PRIMARY CENSUS ABSTRACTS FOR CALCUTTA INDUSTRIAL REGION")
+    calc_cont["columns"] = [dict(c) for c in madr["columns"]]
+    calc_cont["columns"][6] = dict(calc_cont["columns"][6], printed_col_num="")
+    assert len(stitch_vertical_continuations([calc, calc_cont])) == 1
+
+
+def test_merge_band_tables_header_echo_and_anchor_data_seam() -> None:
+    """`merge_band_tables` strips header-stitched top-of-page echo rows and aligns `subtotal` vs `data` seam pairs."""
+    top = {
+        "columns": [{"col_index": 0, "printed_col_num": "2", "header_path": ["T/R/U"]}, {"col_index": 1, "printed_col_num": "6", "header_path": ["Persons"]}],
+        "rows": [
+            *[{"row_index": i, "row_type": "data", "group_path": [], "row_label": f"TopUnit {i}", "cells": ["U", str(1000 + i)]} for i in range(9)],
+            {"row_index": 9, "row_type": "subtotal", "group_path": [], "row_label": "South Suburban Town Group", "cells": ["U", "593"]},
+            {"row_index": 10, "row_type": "data", "group_path": [], "row_label": "(a) South Suburban (M)", "cells": ["U", "280"]},
+            {"row_index": 11, "row_type": "data", "group_path": [], "row_label": "(b) Garden Reach (M)", "cells": ["U", "313"]},
+        ],
+    }
+    bottom = {
+        "columns": list(top["columns"]),
+        "rows": [
+            # 9 echoed top-of-page rows + 1 clipped seam-cut [illegible] row before the 3-row overlap
+            *[{"row_index": i, "row_type": "data", "group_path": [], "row_label": f"TopUnit {i}", "cells": ["U", str(1000 + i)]} for i in range(9)],
+            {"row_index": 9, "row_type": "data", "group_path": [], "row_label": "[illegible]", "cells": ["U", "[illegible]"]},
+            {"row_index": 10, "row_type": "data", "group_path": [], "row_label": "South Suburban Town Group", "cells": ["U", "593"]},
+            {"row_index": 11, "row_type": "data", "group_path": [], "row_label": "(a) South Suburban (M)", "cells": ["U", "280"]},
+            {"row_index": 12, "row_type": "data", "group_path": [], "row_label": "(b) Garden Reach (M)", "cells": ["U", "313"]},
+            {"row_index": 13, "row_type": "data", "group_path": [], "row_label": "Delhi Town Group", "cells": ["U", "5446"]},
+        ],
+    }
+    merged = merge_band_tables(top, bottom)
+    assert len(merged["rows"]) == 13
+    assert merged["rows"][9]["row_type"] == "subtotal"
+    assert merged["rows"][-1]["row_label"] == "Delhi Town Group"
+
+
+def test_stacked_multi_tier_final_leaf_spread_unstack_and_interleave() -> None:
+    """Block-diagonal multi-tier pages unstack and interleaved multi-tier facing spreads stitch in printed_col_num order."""
+    raw_v = {
+        "page_class": "statistical_table_spread_verso",
+        "is_facing_spread_half": "verso_left",
+        "printed_page_number": "140",
+        "table_title": "UNION PRIMARY",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "3", "header_path": ["Area"]},
+            {"col_index": 1, "printed_col_num": "4", "header_path": ["Houses"]},
+            {"col_index": 2, "printed_col_num": "7", "header_path": ["Workers"]},
+            {"col_index": 3, "printed_col_num": "8", "header_path": ["Non-workers"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "NAGALAND T", "cells": ["6366", "80224", "", ""]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "R", "cells": ["6356", "76584", "", ""]},
+            {"row_index": 2, "row_type": "data", "group_path": [], "row_label": "U", "cells": ["10", "3640", "", ""]},
+            {"row_index": 3, "row_type": "data", "group_path": [], "row_label": "NAGALAND T", "cells": ["", "", "219310", "149890"]},
+            {"row_index": 4, "row_type": "data", "group_path": [], "row_label": "R", "cells": ["", "", "212461", "137582"]},
+            {"row_index": 5, "row_type": "data", "group_path": [], "row_label": "U", "cells": ["", "", "6849", "12308"]},
+        ],
+    }
+    raw_r = {
+        "page_class": "statistical_table_spread_recto",
+        "is_facing_spread_half": "recto_right",
+        "printed_page_number": "141",
+        "table_title": "CENSUS ABSTRACTS",
+        "columns": [
+            {"col_index": 0, "printed_col_num": "5", "header_path": ["Population", "Males"]},
+            {"col_index": 1, "printed_col_num": "6", "header_path": ["Population", "Females"]},
+            {"col_index": 2, "printed_col_num": "9", "header_path": ["Total Pop", "Persons"]},
+        ],
+        "rows": [
+            {"row_index": 0, "row_type": "data", "group_path": [], "row_label": "", "cells": ["191027", "178173", ""]},
+            {"row_index": 1, "row_type": "data", "group_path": [], "row_label": "", "cells": ["179261", "170782", ""]},
+            {"row_index": 2, "row_type": "data", "group_path": [], "row_label": "", "cells": ["11766", "7391", ""]},
+            {"row_index": 3, "row_type": "data", "group_path": [], "row_label": "", "cells": ["", "", "369200"]},
+            {"row_index": 4, "row_type": "data", "group_path": [], "row_label": "", "cells": ["", "", "350043"]},
+            {"row_index": 5, "row_type": "data", "group_path": [], "row_label": "", "cells": ["", "", "19157"]},
+        ],
+    }
+    v_c, _ = validate_and_coerce_extraction(raw_v)
+    r_c, _ = validate_and_coerce_extraction(raw_r)
+    assert len(v_c["rows"]) == 3 and len(r_c["rows"]) == 3
+    v_c["source_scan_pages"] = [224]
+    r_c["source_scan_pages"] = [225]
+    assert can_pair_facing_spread(v_c, r_c) is True
+    st, warns = stitch_facing_spread(v_c, r_c)
+    assert warns == []
+    assert [c["printed_col_num"] for c in st["columns"]] == ["3", "4", "5", "6", "7", "8", "9"]
+    assert st["rows"][0]["cells"] == ["6366", "80224", "191027", "178173", "219310", "149890", "369200"]
+
 
 

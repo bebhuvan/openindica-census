@@ -1796,6 +1796,12 @@ def _retry_mismatched_spreads(
                 new_slash = sum(1 for r in g_rows for c in (r.get("cells") or []) if " / " in str(c))
                 old_empty = sum(1 for r in old_rows if all(not str(c).strip() for c in (r.get("cells") or [])))
                 new_empty = sum(1 for r in g_rows if all(not str(c).strip() for c in (r.get("cells") or [])))
+                old_ill = sum(
+                    1 for r in old_rows for c in (r.get("cells") or []) if "[illegible]" in str(c).lower()
+                )
+                new_ill = sum(
+                    1 for r in g_rows for c in (r.get("cells") or []) if "[illegible]" in str(c).lower()
+                )
                 old_rep = reconcile_table(r_ext)
                 new_rep = reconcile_table(guided_tbl)
                 old_pr = old_rep.pass_rate if old_rep.pass_rate is not None else 1.0
@@ -1806,6 +1812,7 @@ def _retry_mismatched_spreads(
                 no_degradation = (
                     len(new_rep.width_mismatches) <= len(old_rep.width_mismatches)
                     and new_empty <= old_empty
+                    and new_ill <= old_ill
                     and new_pr >= old_pr - 0.05
                     and not dropped_named_entities
                 )
@@ -1832,11 +1839,16 @@ def _assemble_tables_from_records(
     spread_warnings: list[str] = []
 
     i = 0
+    saw_prose_break = False
     while i < len(ordered_records):
         rec = ordered_records[i]
         ext = rec.get("extraction") or {}
         pclass = str(ext.get("page_class") or "")
         if pclass in _NON_TABLE_CLASSES or not ext.get("rows"):
+            if assembled and pclass in ("prose_only", "front_matter_toc_or_map"):
+                prose_txt = str(ext.get("prose_text") or "").strip()
+                if len(prose_txt) >= 40:
+                    saw_prose_break = True
             i += 1
             continue
 
@@ -1845,12 +1857,18 @@ def _assemble_tables_from_records(
             nxt_ext = nxt_rec.get("extraction") or {}
             if _can_pair_records_as_facing_spread(rec, nxt_rec):
                 stitched, warns = stitch_facing_spread(ext, nxt_ext)
+                if saw_prose_break:
+                    stitched["_after_prose_section_break"] = True
+                    saw_prose_break = False
                 spread_warnings.extend(warns)
                 assembled.append(stitched)
                 i += 2
                 continue
 
         tbl_copy = json.loads(json.dumps(ext))
+        if saw_prose_break:
+            tbl_copy["_after_prose_section_break"] = True
+            saw_prose_break = False
         if not tbl_copy.get("source_scan_pages") and rec.get("scan_page") is not None:
             tbl_copy["source_scan_pages"] = [int(rec["scan_page"])]
         for r_idx_pos, r_item in enumerate(tbl_copy.get("rows") or []):
@@ -3545,6 +3563,84 @@ def _remap_errata_to_assembled_tables(
     return remapped
 
 
+def _maybe_recover_stage1_raw_extraction(
+    rec_copy: dict[str, Any],
+    raw_dir: Path,
+    schema: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Recover clean cached `stage1/raw/` extraction when pre-fix `tier1e` added `[illegible]` or band seams echoed."""
+    if not raw_dir.is_dir():
+        return None, None
+    scan_page = int(rec_copy.get("scan_page") or 0)
+    if scan_page <= 0:
+        return None, None
+    tiers = set(rec_copy.get("tiers_used") or [])
+    cur_ext = rec_copy.get("extraction") or {}
+    cur_cols = len(cur_ext.get("columns") or [])
+    cur_rows = [r for r in (cur_ext.get("rows") or []) if r.get("row_type") != "section_header"]
+    cur_ill = sum(
+        1 for r in cur_rows for c in (r.get("cells") or []) if "[illegible]" in str(c).lower()
+    )
+
+    def _load_raw_tbl(path: Path) -> dict[str, Any] | None:
+        if not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            content = payload.get("content")
+            parsed = (
+                content
+                if isinstance(content, dict)
+                else extract_json_robust(str(content or ""))
+            )
+            if isinstance(parsed, dict) and parsed.get("rows"):
+                coerced, _ = validate_and_coerce_extraction(parsed, schema)
+                return coerced
+        except (OSError, ValueError, TypeError):
+            return None
+        return None
+
+    # 1. Pre-fix `tier1e_verso_guided_recto` introduced new `[illegible]` cells over a clean Tier-1 extraction
+    if "tier1e_verso_guided_recto" in tiers and cur_ill > 0:
+        b0 = _load_raw_tbl(raw_dir / f"n{scan_page:04d}.band_0.raw.json")
+        b1 = _load_raw_tbl(raw_dir / f"n{scan_page:04d}.band_1.raw.json")
+        cand = merge_band_tables(b0, b1) if (b0 and b1) else None
+        t1 = _load_raw_tbl(raw_dir / f"n{scan_page:04d}.tier1_ember.raw.json")
+        for tag, c_tbl in (("band_merge", cand), ("tier1_ember", t1)):
+            if c_tbl is None or len(c_tbl.get("columns") or []) != cur_cols:
+                continue
+            c_rows = [r for r in (c_tbl.get("rows") or []) if r.get("row_type") != "section_header"]
+            c_ill = sum(
+                1 for r in c_rows for c in (r.get("cells") or []) if "[illegible]" in str(c).lower()
+            )
+            c_rep = reconcile_table(c_tbl)
+            if c_ill < cur_ill and not c_rep.width_mismatches and len(c_rows) >= 10:
+                return c_tbl, f"stage2_recover_pre_guided_{tag}"
+
+    # 2. Pre-fix `band_0 + band_1` fell back to unmerged concatenation (header-crop echo or anchor/data seam)
+    if "tier1b_ember_band_split" in tiers:
+        b0 = _load_raw_tbl(raw_dir / f"n{scan_page:04d}.band_0.raw.json")
+        b1 = _load_raw_tbl(raw_dir / f"n{scan_page:04d}.band_1.raw.json")
+        if b0 and b1:
+            b0_d = sum(1 for r in (b0.get("rows") or []) if r.get("row_type") != "section_header")
+            b1_d = sum(1 for r in (b1.get("rows") or []) if r.get("row_type") != "section_header")
+            if len(cur_rows) == b0_d + b1_d:
+                remerged = merge_band_tables(b0, b1)
+                rem_d = [
+                    r for r in (remerged.get("rows") or []) if r.get("row_type") != "section_header"
+                ]
+                rem_ill = sum(
+                    1
+                    for r in rem_d
+                    for c in (r.get("cells") or [])
+                    if "[illegible]" in str(c).lower()
+                )
+                if len(rem_d) < len(cur_rows) and len(remerged.get("columns") or []) == cur_cols and rem_ill <= cur_ill:
+                    return remerged, "stage2_remerge_band_seam"
+
+    return None, None
+
+
 def assemble_volume(
     ia_id: str,
     out_dir: Path,
@@ -3570,18 +3666,25 @@ def assemble_volume(
         raise FileNotFoundError(f"No Stage 1 page checkpoints found under {pages_dir}")
 
     # Normalize/coerce every record in memory (without mutating Stage 1 immutable checkpoints)
+    raw_dir = out_dir / "stage1" / "raw"
     normalized_records: list[dict[str, Any]] = []
     for rec in raw_records:
         rec_copy = json.loads(json.dumps(rec))
-        ext_coerced, pp_log = validate_and_coerce_extraction(rec_copy.get("extraction"), schema)
+        recovered_tbl, recover_rule = _maybe_recover_stage1_raw_extraction(
+            rec_copy, raw_dir, schema
+        )
+        raw_ext_for_coerce = recovered_tbl if recovered_tbl is not None else rec_copy.get("extraction")
+        ext_coerced, pp_log = validate_and_coerce_extraction(raw_ext_for_coerce, schema)
+        if recover_rule:
+            pp_log.append({"rule": recover_rule})
         if rec_copy.get("extraction", {}).get("source_scan_pages"):
             ext_coerced["source_scan_pages"] = list(rec_copy["extraction"]["source_scan_pages"])
         else:
             ext_coerced["source_scan_pages"] = [int(rec_copy["scan_page"])]
-        if rec_copy.get("extraction", {}).get("healed_coords"):
+        if recovered_tbl is None and rec_copy.get("extraction", {}).get("healed_coords"):
             ext_coerced["healed_coords"] = list(rec_copy["extraction"]["healed_coords"])
         # Preserve per-row healed_cols / crop_provenance_ref / pre_heal_cells if present
-        old_rows = (rec_copy.get("extraction") or {}).get("rows") or []
+        old_rows = [] if recovered_tbl is not None else ((rec_copy.get("extraction") or {}).get("rows") or [])
         for idx, new_r in enumerate(ext_coerced.get("rows") or []):
             if idx < len(old_rows):
                 if old_rows[idx].get("healed_cols"):

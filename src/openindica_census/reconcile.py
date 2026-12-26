@@ -105,8 +105,31 @@ _STRICT_ROMAN_RE = re.compile(
     re.IGNORECASE,
 )
 _ROMAN_VALS = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
-_UA_HEADER_RE = re.compile(r"\b(?:urban\s+agglomeration|u\.?\s*a\.?)\b", re.IGNORECASE)
+_UA_HEADER_RE = re.compile(
+    r"\b(?:urban\s+agglomeration|u\.?\s*a\.?|town\s+group)\b",
+    re.IGNORECASE,
+)
 _UA_COMP_PREFIX_RE = re.compile(r"^\(\s*([a-zivx]{1,4})\s*\)\s+\S", re.IGNORECASE)
+
+NON_ADDITIVE_TABLE_TITLE_RE = re.compile(
+    r"\b(?:sex[-\s]?ratios?|females\s+per\s+1,?000\s+males)\b"
+    r"|\b(?:percentage\s+distribution|distribution\s+per\s+cent|proportions?\s+per\s+(?:cent|100|1,?000|10,?000))\b"
+    r"|\b(?:distribution|proportion|number)\s+of\s+(?:100|1,?000|10,?000)\s+"
+    r"(?:persons?|males?|females?|workers?|population|households?)\b"
+    r"|\b(?:literacy|work(?:er)?|growth|birth|death|fertility|mortality|infant)\s+rates?\b"
+    r"|\brates?\s+in\s+1[89]\d{2}\b",
+    re.IGNORECASE,
+)
+MIXED_COUNT_AND_RATE_TITLE_RE = re.compile(
+    r"\b(?:number|population|actuals?|persons?)\b.*?\band\s+(?:their\s+)?"
+    r"(?:percent(?:ages?)?|per\s+cent|proportions?|rates?|ratios?)\b"
+    r"|\b(?:actual\s+numbers?|numbers?\s+and\s+(?:percent|proportion|rate))",
+    re.IGNORECASE,
+)
+_EXPLICIT_COUNT_SUPERHEADER_RE = re.compile(
+    r"^\s*(?:actual\b|number\s+of\b|total\s+number\s+of\b)",
+    re.IGNORECASE,
+)
 
 _TOTAL_TOP_GROUPS = frozenset(
     {
@@ -291,6 +314,20 @@ def is_non_additive_column(col: dict[str, Any]) -> bool:
     """Return True if column headers represent rates, percentages, ratios, or averages."""
     hdr = " > ".join(str(h) for h in (col.get("header_path") or []))
     return bool(NON_ADDITIVE_HEADER_RE.search(hdr))
+
+
+def is_non_additive_table(table_title: str, columns: list[dict[str, Any]]) -> bool:
+    """Return True if the entire table presents rates, sex-ratios, percentages, or per-1,000 proportions."""
+    title = " ".join(str(table_title or "").split())
+    if not title or not NON_ADDITIVE_TABLE_TITLE_RE.search(title):
+        return False
+    if MIXED_COUNT_AND_RATE_TITLE_RE.search(title):
+        return False
+    for col in columns:
+        hp = [str(h).strip() for h in (col.get("header_path") or []) if str(h).strip()]
+        if hp and _EXPLICIT_COUNT_SUPERHEADER_RE.search(hp[0]):
+            return False
+    return True
 
 
 def is_physical_area_column(col: dict[str, Any], table_title: str = "") -> bool:
@@ -2005,12 +2042,17 @@ def _run_ua_hierarchy_checks(
     tol: float,
     tru_col_idx: int | None,
 ) -> set[int]:
-    """Verify two-tier Urban Agglomeration rollups: `U.A. == sum((a),(b),...)` and `(a) == sum((i),(ii),...)`."""
+    """Verify two-tier Urban Agglomeration / Town Group / Town-with-Parts rollups.
+
+    Handles both `(a),(b),...` with optional `(i),(ii),...` sub-parts AND direct `(i),(ii),...`
+    sub-parts under a Town-with-Parts header (whether the VLM tagged the parent `data` or `subtotal`).
+    """
     ua_consumed: set[int] = set()
     ua_pos: int | None = None
     tier1_children: list[int] = []
     last_alpha_tok: str | None = None
     cur_tier1_pos: int | None = None
+    cur_tier1_is_alpha = False
     tier2_children: list[int] = []
     in_tier2_roman = False
 
@@ -2030,12 +2072,13 @@ def _run_ua_hierarchy_checks(
                 is_currency_col=is_currency_col,
                 tol=tol,
             )
+            ua_consumed.add(cur_tier1_pos)
             ua_consumed.update(tier2_children)
         tier2_children = []
         in_tier2_roman = False
 
     def flush_ua() -> None:
-        nonlocal ua_pos, tier1_children, last_alpha_tok, cur_tier1_pos
+        nonlocal ua_pos, tier1_children, last_alpha_tok, cur_tier1_pos, cur_tier1_is_alpha
         flush_tier2()
         if ua_pos is not None and len(tier1_children) >= 2:
             _check_group_sum(
@@ -2057,13 +2100,14 @@ def _run_ua_hierarchy_checks(
         tier1_children = []
         last_alpha_tok = None
         cur_tier1_pos = None
+        cur_tier1_is_alpha = False
 
     for idx, pos in enumerate(non_sec_positions):
         r = rows[pos]
         rtype = r.get("row_type")
         lbl = str(r.get("row_label") or "")
         sector = _tru_sector_token(r, tru_col_idx)
-        tok = _extract_ua_comp_token(lbl) if rtype == "data" else None
+        tok = _extract_ua_comp_token(lbl) if rtype in ("data", "subtotal") else None
 
         if ua_pos is not None and tok is not None and sector not in ("total", "rural"):
             next_tok = (
@@ -2071,7 +2115,10 @@ def _run_ua_hierarchy_checks(
                 if idx + 1 < len(non_sec_positions)
                 else None
             )
-            if len(tok) >= 2 and _roman_to_int(tok) is not None:
+            if not cur_tier1_is_alpha:
+                # Direct Roman `(i), (ii), ...` under a Town-with-Parts parent (no intermediate `(a)` row)
+                is_tier2 = False
+            elif len(tok) >= 2 and _roman_to_int(tok) is not None:
                 is_tier2 = True
             elif tok == "i":
                 is_tier2 = (next_tok == "ii") or (
@@ -2091,17 +2138,39 @@ def _run_ua_hierarchy_checks(
                 flush_tier2()
                 tier1_children.append(pos)
                 cur_tier1_pos = pos
-                last_alpha_tok = tok
+                if not tier1_children[:-1]:
+                    # First direct child decides whether tier-1 is alphabetic `(a),(b)` vs direct Roman `(i),(ii)`
+                    is_direct_roman = (tok == "i" and next_tok == "ii") or (
+                        len(tok) >= 2 and _roman_to_int(tok) is not None
+                    )
+                    cur_tier1_is_alpha = not is_direct_roman
+                if cur_tier1_is_alpha:
+                    last_alpha_tok = tok
             continue
 
         flush_ua()
         if (
-            rtype == "data"
+            rtype in ("data", "subtotal", "total")
             and tok is None
             and sector not in ("total", "rural")
-            and _UA_HEADER_RE.search(lbl)
+            and not _is_total_label(r)
         ):
-            ua_pos = pos
+            has_ua_title = bool(_UA_HEADER_RE.search(lbl))
+            has_direct_subparts = False
+            if not has_ua_title and idx + 2 < len(non_sec_positions):
+                nr1 = rows[non_sec_positions[idx + 1]]
+                nr2 = rows[non_sec_positions[idx + 2]]
+                t1 = _extract_ua_comp_token(str(nr1.get("row_label") or ""))
+                t2 = _extract_ua_comp_token(str(nr2.get("row_label") or ""))
+                if (
+                    nr1.get("row_type") in ("data", "subtotal")
+                    and nr2.get("row_type") in ("data", "subtotal")
+                    and _tru_sector_token(nr1, tru_col_idx) not in ("total", "rural")
+                    and ((t1 == "a" and t2 in ("b", "i")) or (t1 == "i" and t2 == "ii"))
+                ):
+                    has_direct_subparts = True
+            if has_ua_title or has_direct_subparts:
+                ua_pos = pos
 
     flush_ua()
     return ua_consumed
@@ -2561,14 +2630,19 @@ def reconcile_table(
     n_cols = len(columns)
 
     table_title_str = str(table.get("table_title") or "")
+    table_is_non_additive = is_non_additive_table(table_title_str, columns)
     is_area_aga_col = [is_area_aga_column(col) for col in columns]
     is_currency_col = [is_currency_column(col) for col in columns]
     is_phys_area_col = [is_physical_area_column(col, table_title_str) for col in columns]
-    is_int_count_col = [is_integer_count_column(col) for col in columns]
+    is_int_count_col = [
+        False if table_is_non_additive else is_integer_count_column(col) for col in columns
+    ]
     is_fractional_col = [
         is_currency_col[i] or is_area_aga_col[i] or is_phys_area_col[i] for i in range(n_cols)
     ]
-    skip_col = [is_non_additive_column(col) for col in columns]
+    skip_col = [
+        True if table_is_non_additive else is_non_additive_column(col) for col in columns
+    ]
     col_continuity = check_printed_col_continuity(columns)
 
     width_mismatches: list[int] = []
@@ -2623,7 +2697,8 @@ def reconcile_table(
     checks: list[CheckResult] = []
 
     # 1. Horizontal Males + Females == Total
-    for m_i, f_i, t_i in detect_mf_total_triples(columns):
+    mf_triples = [] if table_is_non_additive else detect_mf_total_triples(columns)
+    for m_i, f_i, t_i in mf_triples:
         for pos, p_cells in parsed_by_pos.items():
             if pos in pct_row_positions:
                 continue
@@ -2671,22 +2746,23 @@ def reconcile_table(
     # 2a. Horizontal hierarchical splits (super_prefix != "") on complete/stitched tables
     is_unstitched_half = table.get("is_facing_spread_half") in ("verso_left", "recto_right")
     split_groups: list[tuple[int, list[int]]] = []
-    if not is_unstitched_half:
-        split_groups.extend(detect_split_total_groups(columns))
-    # Self-contained literacy breakdown (e.g. Bombay Form No. III) and PCA worker/activity partitions
-    seen_split_pairs = {(t, tuple(sorted(p))) for t, p in split_groups}
-    seen_split_targets = {t for t, _ in split_groups}
-    for tot_i, parts in detect_literacy_breakdown_groups(columns):
-        if tot_i not in seen_split_targets:
-            split_groups.append((tot_i, parts))
-            seen_split_targets.add(tot_i)
-            seen_split_pairs.add((tot_i, tuple(sorted(parts))))
-    if not is_unstitched_half:
-        for tot_i, parts in detect_pca_cross_spread_groups(columns):
-            sig = (tot_i, tuple(sorted(parts)))
-            if sig not in seen_split_pairs:
+    if not table_is_non_additive:
+        if not is_unstitched_half:
+            split_groups.extend(detect_split_total_groups(columns))
+        # Self-contained literacy breakdown (e.g. Bombay Form No. III) and PCA worker/activity partitions
+        seen_split_pairs = {(t, tuple(sorted(p))) for t, p in split_groups}
+        seen_split_targets = {t for t, _ in split_groups}
+        for tot_i, parts in detect_literacy_breakdown_groups(columns):
+            if tot_i not in seen_split_targets:
                 split_groups.append((tot_i, parts))
-                seen_split_pairs.add(sig)
+                seen_split_targets.add(tot_i)
+                seen_split_pairs.add((tot_i, tuple(sorted(parts))))
+        if not is_unstitched_half:
+            for tot_i, parts in detect_pca_cross_spread_groups(columns):
+                sig = (tot_i, tuple(sorted(parts)))
+                if sig not in seen_split_pairs:
+                    split_groups.append((tot_i, parts))
+                    seen_split_pairs.add(sig)
 
     for tot_i, part_indices in split_groups:
         for pos, p_cells in parsed_by_pos.items():
@@ -2728,7 +2804,7 @@ def reconcile_table(
             )
 
     # 2b. Horizontal cross-religion / cross-group sums (only on complete/stitched tables)
-    if not _looks_like_half_table(table, columns):
+    if not table_is_non_additive and not _looks_like_half_table(table, columns):
         for tot_i, part_indices in detect_cross_religion_groups(
             columns,
             table_title=table_title_str,

@@ -39,9 +39,16 @@ _LABEL_REF_HEADER_RE = re.compile(
     r"state\s*/\s*district|country\s*/\s*state|district\s*/\s*tehsil|village\s*/\s*town|unit)\b",
     re.IGNORECASE,
 )
-_UA_HEADER_RE = re.compile(r"\b(?:urban\s+agglomeration|u\.?\s*a\.?)\b", re.IGNORECASE)
+_UA_HEADER_RE = re.compile(
+    r"\b(?:urban\s+agglomeration|u\.?\s*a\.?|town\s+group)\b",
+    re.IGNORECASE,
+)
 _UA_COMP_PREFIX_RE = re.compile(r"^\(\s*([a-zivx]{1,4})\s*\)\s+\S", re.IGNORECASE)
 _SECTOR_SUFFIX_RE = re.compile(r"(?:[\s.…—–\-]+)(?:total|rural|urban|[tru])$", re.IGNORECASE)
+_CONT_SECTION_RE = re.compile(
+    r"(?:—|–|-|\s)\b(?:contd|concld|continued|concluded)\.?\b",
+    re.IGNORECASE,
+)
 
 
 def normalize_row_label(label: str) -> str:
@@ -102,11 +109,14 @@ def _row_similarity(
     """Compute (is_match, similarity_score, is_informative) between two candidate rows."""
     t_bucket = _row_type_bucket(r_top.get("row_type", "data"))
     b_bucket = _row_type_bucket(r_bot.get("row_type", "data"))
-    if t_bucket != b_bucket:
+    anchor_data_cross = {t_bucket, b_bucket} == {"data", "anchor"}
+    if t_bucket != b_bucket and not anchor_data_cross:
         return False, 0.0, False
 
     lt = normalize_row_label(r_top.get("row_label", ""))
     lb = normalize_row_label(r_bot.get("row_label", ""))
+    if anchor_data_cross and (not lt or not lb):
+        return False, 0.0, bool(lt or lb)
 
     lbl_sim = 1.0
     sex_prefix_compat = False
@@ -116,12 +126,14 @@ def _row_similarity(
         lb_s = _LEADING_NUM_RE.sub("", lb).strip()
         if lt_s and lb_s:
             lbl_sim = max(lbl_sim, SequenceMatcher(None, lt_s, lb_s).ratio())
-        if lbl_sim < 0.72:
+        min_lbl = 0.85 if anchor_data_cross else 0.72
+        if lbl_sim < min_lbl:
             # Handle band-split label asymmetry where one band emits 'Females..' (with group_path)
             # and the overlapping band emits '2. Sangli .. Females.' — require strong numeric match.
             pure_sex_tokens = ("males", "male", "females", "female")
-            if (lt_s in pure_sex_tokens and lb_s.endswith(f" {lt_s}")) or (
-                lb_s in pure_sex_tokens and lt_s.endswith(f" {lb_s}")
+            if not anchor_data_cross and (
+                (lt_s in pure_sex_tokens and lb_s.endswith(f" {lt_s}"))
+                or (lb_s in pure_sex_tokens and lt_s.endswith(f" {lb_s}"))
             ):
                 sex_prefix_compat = True
                 lbl_sim = 0.75
@@ -154,12 +166,12 @@ def _row_similarity(
             cell_score += 0.5
 
     cell_frac = cell_score / n_max
-    is_informative = bool(lt or lb or t_bucket == "anchor" or any(x != "0" for x in ct))
+    is_informative = bool(lt or lb or "anchor" in (t_bucket, b_bucket) or any(x != "0" for x in ct))
 
-    if bool(lt) != bool(lb) and t_bucket != "anchor" and cell_frac < 0.90:
+    if bool(lt) != bool(lb) and "anchor" not in (t_bucket, b_bucket) and cell_frac < 0.90:
         return False, 0.0, is_informative
 
-    min_cell_frac = 0.85 if sex_prefix_compat else 0.75
+    min_cell_frac = 0.85 if (sex_prefix_compat or anchor_data_cross) else 0.75
     if cell_frac < min_cell_frac:
         return False, cell_frac, is_informative
 
@@ -181,6 +193,11 @@ def _merge_row_pair(
         q_bot = _row_quality_score(r_bot, n_cols)
         winner = dict(r_top if q_top >= q_bot else r_bot)
 
+    if winner.get("row_type") == "data":
+        for other in (r_top, r_bot):
+            if other.get("row_type") in _ANCHOR_ROW_TYPES:
+                winner["row_type"] = other["row_type"]
+                break
     winner["cells"] = list(winner.get("cells") or [])
     winner["group_path"] = list(winner.get("group_path") or [])
     return winner
@@ -241,7 +258,7 @@ def _remap_band_rows_to_columns(
 def merge_band_tables(
     top: dict[str, Any],
     bottom: dict[str, Any],
-    overlap_window: int = 18,
+    overlap_window: int = 22,
 ) -> dict[str, Any]:
     """Merge vertically split band extractions using contiguous overlap sequence alignment.
 
@@ -303,10 +320,17 @@ def merge_band_tables(
     best_score = -1.0
     best_align: tuple[int, int, bool] | None = None  # (k, b_start, edge_replaced)
 
-    max_b_start = min(6, max(0, head_len - 1))
+    max_b_start = min(14, max(0, head_len - 1))
+    top_head_sigs = [
+        tuple(normalize_cell_value(c) for c in (r.get("cells") or []))
+        for r in top_rows[: min(16, len(top_rows))]
+        if r.get("row_type") != "section_header"
+    ]
     for b_start in range(max_b_start + 1):
         max_k = min(tail_len, head_len - b_start)
         for k in range(max_k, 0, -1):
+            if b_start > 6 and k < 2:
+                continue
             if (
                 b_start > 0
                 and k == 1
@@ -377,12 +401,26 @@ def merge_band_tables(
             if k == 1 and sims[0] < 0.85 and anchor_matches == 0:
                 continue
 
+            # Reduce skip penalty when skipped leading bottom rows merely echo top-of-page header-crop rows
+            echo_skipped = 0
+            if b_start > 0 and top_head_sigs:
+                top_sig_set = set(top_head_sigs)
+                for skipped_r in head[:b_start]:
+                    if skipped_r.get("row_type") == "section_header":
+                        echo_skipped += 1
+                        continue
+                    s_cells = [normalize_cell_value(c) for c in (skipped_r.get("cells") or [])]
+                    if tuple(s_cells) in top_sig_set or any(x == "[illegible]" for x in s_cells):
+                        echo_skipped += 1
+            non_echo_b_start = max(0, b_start - echo_skipped)
+            skip_penalty = 0.5 * non_echo_b_start + 0.1 * echo_skipped
+
             score = (
                 k * 2.0
                 + sum(sims)
                 + (1.5 * anchor_matches)
                 + (1.0 if k >= 2 else 0.0)
-                - (0.5 * b_start)
+                - skip_penalty
                 - (0.25 if edge_replaced else 0.0)
             )
             if score > best_score:
@@ -534,6 +572,54 @@ def _titles_form_spread(verso_title: str, recto_title: str) -> bool:
     return SequenceMatcher(None, vt_low.rstrip("."), rt_low.rstrip(".")).ratio() >= 0.70
 
 
+def _extract_col_pnum_runs(
+    cols: list[dict[str, Any]],
+    *,
+    strip_leading_refs: bool = False,
+) -> list[list[int]] | None:
+    """Partition `cols`'s numeric `printed_col_num`s into contiguous `+1` runs, or `None` if non-numeric/unordered."""
+    start_idx = 0
+    if strip_leading_refs:
+        lead, _ = _split_leading_reference_cols(cols)
+        start_idx = len(lead)
+    end_idx = _trailing_reference_col_start(cols)
+    active = cols[start_idx:end_idx]
+    if not active:
+        return None
+    nums: list[int] = []
+    for c in active:
+        n = _parse_int_token(c.get("printed_col_num"))
+        if n is None:
+            return None
+        nums.append(n)
+    runs: list[list[int]] = [[nums[0]]]
+    for n in nums[1:]:
+        if n == runs[-1][-1] + 1:
+            runs[-1].append(n)
+        elif n > runs[-1][-1] + 1:
+            runs.append([n])
+        else:
+            return None
+    return runs
+
+
+def _is_interleaved_multi_tier_spread(
+    v_cols: list[dict[str, Any]],
+    r_cols: list[dict[str, Any]],
+) -> bool:
+    """Return True when facing verso & recto pages stack K >= 2 interleaved horizontal column tiers."""
+    v_runs = _extract_col_pnum_runs(v_cols, strip_leading_refs=True)
+    r_runs = _extract_col_pnum_runs(r_cols, strip_leading_refs=False)
+    if not v_runs or not r_runs or len(v_runs) < 2 or len(v_runs) != len(r_runs):
+        return False
+    for k_i in range(len(v_runs)):
+        if v_runs[k_i][-1] + 1 != r_runs[k_i][0]:
+            return False
+        if k_i + 1 < len(v_runs) and r_runs[k_i][-1] + 1 != v_runs[k_i + 1][0]:
+            return False
+    return True
+
+
 def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool:
     """Return True if adjacent pages (verso, recto) form a two-page facing spread."""
     v_class = str(verso.get("page_class") or "")
@@ -581,6 +667,9 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
 
     vp = _parse_int_token(verso.get("printed_page_number"))
     rp = _parse_int_token(recto.get("printed_page_number"))
+    page_continues = vp is not None and rp is not None and vp % 2 == 0 and rp == vp + 1
+    interleaved_tiers = _is_interleaved_multi_tier_spread(v_cols, r_cols)
+
     # Physical codex bookbinding invariant: odd printed page N (>=3) and even page N+1 are on opposite
     # sides (front and back) of the SAME physical leaf and can never form a facing spread; allow `1 -> 2`
     # only for 1-indexed standalone appendices where recto is genuinely label-less and columns advance.
@@ -592,13 +681,28 @@ def can_pair_facing_spread(verso: dict[str, Any], recto: dict[str, Any]) -> bool
         and (
             vp >= 3
             or r_empty_lbl < 0.80
-            or (v_last_col is not None and r_first_col is not None and r_first_col <= v_last_col)
+            or (
+                not interleaved_tiers
+                and v_last_col is not None
+                and r_first_col is not None
+                and r_first_col <= v_last_col
+            )
         )
     ):
         return False
-    if v_last_col is not None and r_first_col is not None and r_first_col <= v_last_col:
+    if (
+        not interleaved_tiers
+        and v_last_col is not None
+        and r_first_col is not None
+        and r_first_col <= v_last_col
+    ):
         return False
-    page_continues = vp is not None and rp is not None and vp % 2 == 0 and rp == vp + 1
+    if interleaved_tiers and (
+        page_continues
+        or r_half == "recto_right"
+        or r_class == "statistical_table_spread_recto"
+    ):
+        return True
 
     # Guard against pairing a headerless vertical continuation page (e.g. rotated 1971 broadsheets
     # n0034 -> n0035) as a horizontal facing spread when the VLM mis-tagged it `recto_right` and the
@@ -852,6 +956,116 @@ def _align_segment_rows(
     return out
 
 
+def _is_all_nil_sector_data_row(row: dict[str, Any]) -> bool:
+    """Return True if all non-sector data cells of `row` are nil (`..`, `-`, `Nil`, blank) without `[illegible]`."""
+    cells = [str(c).strip() for c in (row.get("cells") or [])]
+    if not cells:
+        return False
+    start = 1 if cells[0].lower().rstrip(".") in ("t", "r", "u", "total", "rural", "urban") else 0
+    data_slice = cells[start:]
+    if not data_slice:
+        return False
+    return all(normalize_cell_value(c) == "0" for c in data_slice)
+
+
+def _norm_nonref_sig_cell(raw: str) -> str:
+    s = str(raw or "").strip()
+    # Strip dual-area `(a) <num>` prefix + `(b)` tag so `(a) 49\n(b) 49` on T matches `49` on U/R
+    s = re.sub(r"^\(\s*a\s*\)\s*[\d,.\u00b7]+\s*", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"^\(\s*b\s*\)\s*", "", s, flags=re.IGNORECASE).strip()
+    return normalize_cell_value(s)
+
+
+def _norm_nonref_sig(row: dict[str, Any]) -> tuple[str, ...]:
+    cells = [str(c).strip() for c in (row.get("cells") or [])]
+    start = 1 if cells and cells[0].lower().rstrip(".") in ("t", "r", "u", "total", "rural", "urban") else 0
+    return tuple(_norm_nonref_sig_cell(c) for c in cells[start:])
+
+
+def _sigs_agree_twin(s1: tuple[str, ...], s2: tuple[str, ...], min_ratio: float = 0.80) -> bool:
+    if not s1 or len(s1) != len(s2) or not any(x != "0" for x in s1):
+        return False
+    agree = sum(1 for a, b in zip(s1, s2) if a == b) / len(s1)
+    return agree >= min_ratio
+
+
+def _find_omitted_nil_sector_indices(
+    v_data: list[dict[str, Any]],
+    r_data: list[dict[str, Any]],
+) -> list[int] | None:
+    """Locate omitted all-`..` `R`/`U` rows on label-less recto pages between identical `T == U` (or `T == R`) twins."""
+    import itertools
+
+    diff = len(v_data) - len(r_data)
+    if not (1 <= diff <= 4) or not r_data:
+        return None
+
+    v_sigs = [_norm_nonref_sig(r) for r in v_data]
+    r_sigs = [_norm_nonref_sig(r) for r in r_data]
+
+    candidates: list[tuple[int, int, int]] = []  # (nil_v_idx, twin1_v_idx, twin2_v_idx)
+    for vi in range(len(v_data)):
+        if not _is_all_nil_sector_data_row(v_data[vi]):
+            continue
+        # Pattern 1: T (vi-1), R=.. (vi), U (vi+1) with T == U and non-zero
+        if (
+            0 <= vi - 1
+            and vi + 1 < len(v_data)
+            and _sigs_agree_twin(v_sigs[vi - 1], v_sigs[vi + 1])
+        ):
+            candidates.append((vi, vi - 1, vi + 1))
+        # Pattern 2: T (vi-2), R (vi-1), U=.. (vi) with T == R and non-zero
+        elif (
+            0 <= vi - 2
+            and _sigs_agree_twin(v_sigs[vi - 2], v_sigs[vi - 1])
+        ):
+            candidates.append((vi, vi - 2, vi - 1))
+
+    if len(candidates) < diff:
+        return None
+
+    for combo in itertools.combinations(candidates, diff):
+        omitted_set = {c[0] for c in combo}
+        if len(omitted_set) != diff:
+            continue
+        v_to_r: dict[int, int] = {}
+        r_cursor = 0
+        for vi in range(len(v_data)):
+            if vi not in omitted_set:
+                v_to_r[vi] = r_cursor
+                r_cursor += 1
+        all_twins_match = True
+        for nil_vi, vt1, vt2 in combo:
+            rt1 = v_to_r.get(vt1)
+            rt2 = v_to_r.get(vt2)
+            if rt1 is None or rt2 is None or rt1 >= len(r_sigs) or rt2 >= len(r_sigs):
+                all_twins_match = False
+                break
+            rs1, rs2 = r_sigs[rt1], r_sigs[rt2]
+            if not rs1 or len(rs1) != len(rs2):
+                all_twins_match = False
+                break
+            agree = sum(1 for a, b in zip(rs1, rs2) if a == b) / len(rs1)
+            if agree < 0.85:
+                all_twins_match = False
+                break
+            # Reject if recto already kept an explicit all-nil row at this exact slot!
+            if any(x != "0" for x in rs1) and rt2 == rt1 + 2 and all(x == "0" for x in r_sigs[rt1 + 1]):
+                all_twins_match = False
+                break
+            if (
+                nil_vi == vt2 + 1
+                and rt2 + 1 < len(r_sigs)
+                and all(x == "0" for x in r_sigs[rt2 + 1])
+                and (nil_vi + 1 >= len(v_data) or not _is_all_nil_sector_data_row(v_data[nil_vi + 1]))
+            ):
+                all_twins_match = False
+                break
+        if all_twins_match:
+            return sorted(omitted_set)
+    return None
+
+
 def _align_verso_recto_data(
     v_data: list[dict[str, Any]],
     r_data: list[dict[str, Any]],
@@ -868,12 +1082,12 @@ def _align_verso_recto_data(
     # leave trailing gutter-facing verso columns blank while recto has the exact populated row count.
     if len(v_data) > len(r_data):
         max_v_cells = max((len(r.get("cells") or []) for r in v_data), default=0)
-        tail_w = min(3, max(1, max_v_cells - 1))
+        tail_start = max(2, max_v_cells - 3) if max_v_cells >= 3 else max(0, max_v_cells - 1)
         if max_v_cells >= 2:
             gutter_active = [
                 i
                 for i, r in enumerate(v_data)
-                if any(str(c).strip() for c in (r.get("cells") or [])[max_v_cells - tail_w :])
+                if any(str(c).strip() for c in (r.get("cells") or [])[tail_start:])
             ]
             if len(gutter_active) == len(r_data) and (
                 not v_anc
@@ -884,6 +1098,29 @@ def _align_verso_recto_data(
                 for r_pos, v_pos in enumerate(gutter_active):
                     aligned_g[v_pos] = r_data[r_pos]
                 return aligned_g
+
+        # Check omitted all-nil (`..`) sector rows between identical T == U / T == R twins on recto
+        omitted_nil = _find_omitted_nil_sector_indices(v_data, r_data)
+        if omitted_nil is not None:
+            omitted_set = set(omitted_nil)
+            max_r_w = max((len(r.get("cells") or []) for r in r_data), default=0)
+            aligned_nil: list[dict[str, Any] | None] = []
+            r_cursor = 0
+            for vi in range(len(v_data)):
+                if vi in omitted_set:
+                    aligned_nil.append(
+                        {
+                            "row_index": None,
+                            "source_row_index": None,
+                            "row_type": "data",
+                            "cells": [".."] * max_r_w,
+                            "_synthetic_omitted_nil": True,
+                        }
+                    )
+                else:
+                    aligned_nil.append(r_data[r_cursor])
+                    r_cursor += 1
+            return aligned_nil
 
     used_pseudo = False
     if not r_anc and v_anc:
@@ -1053,6 +1290,21 @@ def stitch_facing_spread(
         recto_merged_slice.append(c_out)
     _repair_gutter_straddled_headers(merged_cols, recto_merged_slice)
     merged_cols.extend(recto_merged_slice)
+    interleaved_perm: list[int] | None = None
+    if _is_interleaved_multi_tier_spread(v_cols, r_cols):
+        interleaved_perm = sorted(
+            range(len(merged_cols)),
+            key=lambda idx: (
+                _parse_int_token(merged_cols[idx].get("printed_col_num")) or (10_000 + idx),
+                idx,
+            ),
+        )
+        reordered_cols: list[dict[str, Any]] = []
+        for new_ci, old_ci in enumerate(interleaved_perm):
+            cc = dict(merged_cols[old_ci])
+            cc["col_index"] = new_ci
+            reordered_cols.append(cc)
+        merged_cols = reordered_cols
 
     v_data = [r for r in v_rows if r.get("row_type") != "section_header"]
     r_data = [r for r in r_rows if r.get("row_type") != "section_header"]
@@ -1139,19 +1391,26 @@ def stitch_facing_spread(
             final_row_label = harvested_label
         v_src_sp = v_scans[0] if v_scans else vr.get("source_scan_page")
         v_src_ri = vr.get("source_row_index", vr.get("row_index", len(merged_rows)))
+        rr_is_real = rr is not None and not rr.get("_synthetic_omitted_nil")
         r_src_sp = (
-            (r_scans[0] if r_scans else rr.get("source_scan_page")) if rr is not None else None
+            (r_scans[0] if r_scans else rr.get("source_scan_page")) if rr_is_real else None
         )
         r_src_ri = (
-            rr.get("source_row_index", rr.get("row_index")) if rr is not None else None
+            rr.get("source_row_index", rr.get("row_index")) if rr_is_real else None
         )
+        combined_cells = v_cells + r_cells
+        if interleaved_perm is not None and len(combined_cells) == len(interleaved_perm):
+            combined_cells = [combined_cells[old_ci] for old_ci in interleaved_perm]
+            if merged_healed:
+                inv_perm = {old_ci: new_ci for new_ci, old_ci in enumerate(interleaved_perm)}
+                merged_healed = sorted(inv_perm[c] for c in merged_healed if c in inv_perm)
         row_out: dict[str, Any] = {
             "row_index": len(merged_rows),
             "source_row_index": v_src_ri,
             "row_type": vr.get("row_type"),
             "group_path": list(vr.get("group_path") or []),
             "row_label": final_row_label,
-            "cells": v_cells + r_cells,
+            "cells": combined_cells,
             "spread_sources": {
                 "0": {
                     "verso_scan_page": None if v_src_sp is None else int(v_src_sp),
@@ -1169,7 +1428,7 @@ def stitch_facing_spread(
         if row_scans:
             row_out["source_scan_page"] = row_scans[0]
             row_out["source_scan_pages"] = row_scans
-        if rr is not None:
+        if rr_is_real and rr is not None:
             if r_scans:
                 row_out["recto_source_scan_page"] = r_scans[0]
             if rr.get("source_row_index", rr.get("row_index")) is not None:
@@ -1416,12 +1675,13 @@ def _clean_entity_name_for_chain(row: dict[str, Any]) -> str:
     if gp:
         candidates.append(str(gp[-1]).strip())
     for raw in candidates:
-        if not raw:
+        if not raw or _CONT_SECTION_RE.search(raw):
             continue
         s = normalize_row_label(raw)
         s = re.sub(r"[*†‡§‖¶@#+$]+", "", s).strip()
         s = _LEADING_NUM_RE.sub("", s).strip()
         s = _SECTOR_SUFFIX_RE.sub("", s).strip()
+        s = re.sub(r"\s*\(\s*a\s*\)$", "", s, flags=re.IGNORECASE).strip()
         s = _LABEL_TRAIL_RE.sub("", s).strip()
         if (
             s
@@ -1442,6 +1702,38 @@ def _clean_entity_name_for_chain(row: dict[str, Any]) -> str:
         ):
             return s
     return ""
+
+
+def _outer_section_containers(table: dict[str, Any]) -> set[str]:
+    """Return normalized names of section headers and outer `group_path[0]` State/Section containers."""
+    from collections import Counter
+
+    containers: set[str] = set()
+    gp0_counts: Counter[str] = Counter()
+    for r in table.get("rows") or []:
+        if r.get("row_type") == "section_header":
+            sec = _clean_entity_name_for_chain({"row_label": _CONT_SECTION_RE.sub("", str(r.get("row_label") or ""))})
+            if sec:
+                containers.add(sec)
+            continue
+        gp = r.get("group_path") or []
+        if gp:
+            raw_g0 = str(gp[0]).strip()
+            g0 = _clean_entity_name_for_chain({"row_label": _CONT_SECTION_RE.sub("", raw_g0)})
+            if g0:
+                gp0_counts[g0] += 1
+                if _CONT_SECTION_RE.search(raw_g0) or (
+                    len(raw_g0) >= 4 and raw_g0.isupper() and not _LEADING_NUM_RE.match(raw_g0)
+                ):
+                    containers.add(g0)
+    for g0, cnt in gp0_counts.items():
+        if cnt >= 6:
+            containers.add(g0)
+    return containers
+
+
+def _direct_label_entity_for_chain(row: dict[str, Any]) -> str:
+    return _clean_entity_name_for_chain({"row_label": row.get("row_label", "")})
 
 
 def _can_chain_spreads_horizontally(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -1499,28 +1791,49 @@ def _can_chain_spreads_horizontally(left: dict[str, Any], right: dict[str, Any])
         aligned_preview = list(r_data)
     elif len(l_data) > len(r_data):
         max_l_cells = max((len(r.get("cells") or []) for r in l_data), default=0)
-        tail_w = min(3, max(1, max_l_cells - 1))
+        tail_start = max(2, max_l_cells - 3) if max_l_cells >= 3 else max(0, max_l_cells - 1)
         if max_l_cells >= 2:
             gutter_active = [
                 i
                 for i, r in enumerate(l_data)
-                if any(str(c).strip() for c in (r.get("cells") or [])[max_l_cells - tail_w :])
+                if any(str(c).strip() for c in (r.get("cells") or [])[tail_start:])
             ]
             if len(gutter_active) == len(r_data):
                 aligned_preview = [None] * len(l_data)
                 for r_pos, l_pos in enumerate(gutter_active):
                     aligned_preview[l_pos] = r_data[r_pos]
+        if aligned_preview is None:
+            omitted_nil = _find_omitted_nil_sector_indices(l_data, r_data)
+            if omitted_nil is not None:
+                omitted_set = set(omitted_nil)
+                aligned_preview = []
+                r_cur = 0
+                for li in range(len(l_data)):
+                    if li in omitted_set:
+                        aligned_preview.append(None)
+                    else:
+                        aligned_preview.append(r_data[r_cur])
+                        r_cur += 1
     if aligned_preview is None:
         return False
 
+    outer_containers = _outer_section_containers(left) | _outer_section_containers(right)
     named_pairs: list[tuple[str, str]] = []
     for lr, rr in zip(l_data, aligned_preview):
         if rr is None:
             continue
         ln = _clean_entity_name_for_chain(lr)
         rn = _clean_entity_name_for_chain(rr)
-        if ln and rn:
-            named_pairs.append((ln, rn))
+        if not (ln and rn):
+            continue
+        # Skip asymmetric outer-State vs child-district comparisons when a bare 'R'/'U' row fell back
+        # to an outer State container `group_path[0]` while the paired spread carried the child district.
+        if ln != rn and (
+            (ln in outer_containers and not _direct_label_entity_for_chain(lr))
+            or (rn in outer_containers and not _direct_label_entity_for_chain(rr))
+        ):
+            continue
+        named_pairs.append((ln, rn))
     if len(named_pairs) >= 2:
         matches = sum(
             1
@@ -1677,7 +1990,8 @@ def _merge_horizontal_spread_pair(
         merged_ss: dict[str, dict[str, int | None]] = {
             str(k): dict(v) for k, v in (lr.get("spread_sources") or {}).items()
         }
-        if rr is not None:
+        rr_is_real = rr is not None and not rr.get("_synthetic_omitted_nil")
+        if rr_is_real and rr is not None:
             rr_ss = rr.get("spread_sources") or {}
             for r_sk in r_slot_keys:
                 src_entry = rr_ss.get(str(r_sk)) or rr_ss.get(r_sk)
@@ -1738,6 +2052,11 @@ def _merge_horizontal_spread_pair(
         "source_scan_pages": list(dict.fromkeys(l_scans + r_scans)),
         "needs_guided_retry": bool(
             left.get("needs_guided_retry") or right.get("needs_guided_retry")
+        ),
+        **(
+            {"_after_prose_section_break": True}
+            if left.get("_after_prose_section_break")
+            else {}
         ),
     }
 
@@ -1843,6 +2162,20 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
     if p_ids and n_ids and p_ids[0].strip() != n_ids[0].strip():
         return False
 
+    p_base = _strip_contd(prev_title)
+    n_base = _strip_contd(next_title)
+    # Guard against merging distinct regional/topical scopes ("... FOR CALCUTTA ..." vs "... FOR MADRAS ...")
+    m_for_p = re.search(r"\bfor\s+([a-z][a-z0-9\s,&\-]{3,})$", p_base)
+    m_for_n = re.search(r"\bfor\s+([a-z][a-z0-9\s,&\-]{3,})$", n_base)
+    if m_for_p and m_for_n and m_for_p.group(1).strip() != m_for_n.group(1).strip():
+        return False
+
+    # Do not stitch across an explicit intervening prose/appendix divider flag stamped during assembly
+    if next_table.get("_after_prose_section_break") and not any(
+        k in next_title.lower() for k in ("contd", "continued", "cont.")
+    ):
+        return False
+
     p_sig = _col_signature(prev_table)
     n_sig = _col_signature(next_table)
     if any(p_sig) and p_sig == n_sig:
@@ -1851,8 +2184,6 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
     next_low = next_title.lower()
     has_contd = any(k in next_low for k in ("contd", "continued", "cont."))
 
-    p_base = _strip_contd(prev_title)
-    n_base = _strip_contd(next_title)
     titles_similar = bool(
         p_base and n_base and SequenceMatcher(None, p_base, n_base).ratio() >= 0.75
     )
@@ -1870,11 +2201,20 @@ def can_continue_vertically(prev_table: dict[str, Any], next_table: dict[str, An
     ):
         return True
 
-    # Check printed_col_num sequence equality + continuation/matching title
+    # Check printed_col_num sequence equality (allowing <= 2 omitted blank pnums when >= 90% match)
     p_pcols = _printed_col_range(prev_table)
     n_pcols = _printed_col_range(next_table)
     nonempty_pcols = sum(1 for x in p_pcols if x)
-    pcols_match = nonempty_pcols >= max(1, len(p_cols) // 2) and p_pcols == n_pcols
+    pcols_conflict = any(a and b and a != b for a, b in zip(p_pcols, n_pcols))
+    pcols_agree_cnt = sum(1 for a, b in zip(p_pcols, n_pcols) if a and a == b)
+    pcols_match = (
+        nonempty_pcols >= max(1, len(p_cols) // 2)
+        and not pcols_conflict
+        and (
+            p_pcols == n_pcols
+            or (len(p_cols) >= 10 and pcols_agree_cnt >= max(len(p_cols) - 2, int(len(p_cols) * 0.90)))
+        )
+    )
 
     if pcols_match and (has_contd or titles_similar):
         return True
